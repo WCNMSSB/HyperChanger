@@ -8219,9 +8219,32 @@ class HyperSystemUiModule : XposedModule() {
         }.getOrDefault(false)
 
         val positionFlows = findFodNotificationPositionFlows(classLoader)
+        var sinkMethodHookInstalled = false
         var positionHookCount = 0
         positionFlows.forEachIndexed { index, positionFlowClass ->
             runCatching {
+                // Prefer the vendor's own sink-limit predicate. On current SystemUI builds it is
+                // emitted in the combine transform's $3 helper and directly controls whether
+                // lockscreen notifications are constrained by the notification sink position.
+                // Keep the Flow-source override below as a compatibility fallback for builds
+                // where Xiaomi changes or removes this helper.
+                val sinkTransformClass = runCatching {
+                    positionFlowClass.classLoader.loadClass(positionFlowClass.name + "\u00243")
+                }.getOrNull()
+                val sinkPredicate = sinkTransformClass?.declaredMethods?.firstOrNull { method ->
+                    method.name == "isLockscreenNotificationSinkEnabled" &&
+                        method.parameterCount == 0 && method.returnType == Boolean::class.javaPrimitiveType
+                }
+                if (sinkPredicate != null) {
+                    hook(sinkPredicate)
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .setId("lockscreen-notification-sink-limit-$index")
+                        .intercept { chain ->
+                            if (isNotificationFodPositionLimitRemoved(preferences)) false else chain.proceed()
+                        }
+                    sinkMethodHookInstalled = true
+                }
+
                 val flowsField = positionFlowClass.getDeclaredField("\u0024flows\u0024inlined")
                     .apply { isAccessible = true }
                 val collect = positionFlowClass.declaredMethods.firstOrNull { method ->
@@ -8231,8 +8254,8 @@ class HyperSystemUiModule : XposedModule() {
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .setId("lockscreen-notification-fod-position-$index")
                     .intercept { chain ->
-                        runCatching {
-                            installFodEnrollmentFlowOverride(
+                        if (!sinkMethodHookInstalled) runCatching {
+                            installFodSinkFlowOverride(
                                 chain.thisObject,
                                 flowsField,
                                 positionFlowClass.classLoader,
@@ -8265,7 +8288,7 @@ class HyperSystemUiModule : XposedModule() {
             btm.m.os4.systemuihook.HookModuleLogger.log(this,
                 Log.INFO,
                 TAG,
-                "Installed lockscreen notification FOD hooks: shelf=$shelfSpaceHookInstalled, position=$positionHookCount",
+                "Installed lockscreen notification FOD hooks: shelf=$shelfSpaceHookInstalled, sink=$sinkMethodHookInstalled, position=$positionHookCount",
             )
         } else {
             btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.ERROR, TAG, "Could not locate lockscreen notification FOD-position flow")
@@ -8294,11 +8317,11 @@ class HyperSystemUiModule : XposedModule() {
     }
 
     /**
-     * Makes the final combine input (hasEnrolledTemplatesFlow) report false while the feature is
-     * enabled.  Decorating the source flow keeps preference changes live and leaves all other
-     * FOD behavior untouched.
+     * Compatibility fallback for SystemUI builds without the sink predicate helper. Makes the
+     * final combine input report false while the feature is enabled. Decorating the source flow
+     * keeps preference changes live and leaves the other combine inputs untouched.
      */
-    private fun installFodEnrollmentFlowOverride(
+    private fun installFodSinkFlowOverride(
         combineFlow: Any?,
         flowsField: java.lang.reflect.Field,
         classLoader: ClassLoader,
@@ -8307,22 +8330,22 @@ class HyperSystemUiModule : XposedModule() {
         val owner = combineFlow ?: return
         val flows = flowsField.get(owner) as? Array<Any?> ?: return
         if (flows.isEmpty()) return
-        synchronized(fodEnrollmentFlowOverrides) {
-            if (fodEnrollmentFlowOverrides.containsKey(owner)) return
+        synchronized(fodSinkFlowOverrides) {
+            if (fodSinkFlowOverrides.containsKey(owner)) return
             val sourceFlow = flows.lastOrNull() ?: return
             val flowClass = classLoader.loadClass("kotlinx.coroutines.flow.Flow")
             if (!flowClass.isInstance(sourceFlow)) return
-            flows[flows.lastIndex] = createFodEnrollmentFlowOverride(
+            flows[flows.lastIndex] = createFodSinkFlowOverride(
                 sourceFlow,
                 flowClass,
                 classLoader,
                 preferences,
             )
-            fodEnrollmentFlowOverrides[owner] = sourceFlow
+            fodSinkFlowOverrides[owner] = sourceFlow
         }
     }
 
-    private fun createFodEnrollmentFlowOverride(
+    private fun createFodSinkFlowOverride(
         sourceFlow: Any,
         flowClass: Class<*>,
         classLoader: ClassLoader,
@@ -12861,7 +12884,7 @@ class HyperSystemUiModule : XposedModule() {
         private val lockscreenMusicLockscreenControllers = Collections.synchronizedMap(
             WeakHashMap<View, LockscreenMusicLockscreenController>(),
         )
-        private val fodEnrollmentFlowOverrides = WeakHashMap<Any, Any>()
+        private val fodSinkFlowOverrides = WeakHashMap<Any, Any>()
         private val mediaMaterialApplying = ThreadLocal<Boolean>()
         private val focusMaterialApplying = ThreadLocal<Boolean>()
         private val normalNotificationGlassParamsCache =
