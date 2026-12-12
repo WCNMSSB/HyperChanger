@@ -3708,5 +3708,11 @@
   "smartCardExportPng": "Export PNG",
   "smartCardInUse": "In use · %1$s",
   "smartCardRename": "Rename",
-  "smartCardManage": "Manage artwork"
+  "smartCardManage": "Manage artwork",
+  "desktopVersionNoticeTitle": "Version Notice",
+  "desktopVersionNoticeMessage": "Requires Launcher version %1$s",
+  "cameraVersionNoticeTitle": "Version Notice",
+  "cameraVersionNoticeMessage": "Requires Camera version %1$s",
+  "versionNoticeGotIt": "Got it",
+  "versionNoticeDontShowAgain": "Don't show again"
 }
