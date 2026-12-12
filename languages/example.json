@@ -3659,5 +3659,11 @@
   "smartCardExportPng": "导出 PNG",
   "smartCardInUse": "使用中 · %1$s",
   "smartCardRename": "重命名",
-  "smartCardManage": "管理卡面"
+  "smartCardManage": "管理卡面",
+  "desktopVersionNoticeTitle": "版本提示",
+  "desktopVersionNoticeMessage": "需要桌面版本%1$s",
+  "cameraVersionNoticeTitle": "版本提示",
+  "cameraVersionNoticeMessage": "需要相机版本%1$s",
+  "versionNoticeGotIt": "我知道了",
+  "versionNoticeDontShowAgain": "以后不再提示"
 }

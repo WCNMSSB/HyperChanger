@@ -2705,6 +2705,15 @@ private fun CategoryHome(
     searchNavigationStyle: String,
     onOpenModuleSettings: (ModuleSettingsSection?, PageId?) -> Unit,
 ) {
+    val context = LocalContext.current
+    var showDesktopVersionNotice by remember { mutableStateOf(false) }
+    val openWithVersionCheck: (PageId) -> Unit = { page ->
+        if (page == PageId.DESKTOP && !isDesktopVersionNoticeDismissed(context)) {
+            showDesktopVersionNotice = true
+        } else {
+            open(page)
+        }
+    }
     val resultNavigationScope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -2812,7 +2821,7 @@ private fun CategoryHome(
                     ),
                     iconStyle = homeIconStyle,
                     enabled = connected,
-                    open = open,
+                    open = openWithVersionCheck,
                 )
             }
             item {
@@ -2851,6 +2860,99 @@ private fun CategoryHome(
                     open = open,
                 )
             }
+        }
+    }
+    DesktopVersionNoticeDialog(
+        show = showDesktopVersionNotice,
+        onDismissRequest = { showDesktopVersionNotice = false },
+        onGotIt = {
+            showDesktopVersionNotice = false
+            open(PageId.DESKTOP)
+        },
+        onDontShowAgain = {
+            dismissDesktopVersionNotice(context)
+            showDesktopVersionNotice = false
+            open(PageId.DESKTOP)
+        },
+    )
+}
+
+
+private const val VERSION_NOTICE_PREFS = "version_notices"
+private const val KEY_DESKTOP_VERSION_NOTICE_DISMISSED = "desktop_version_notice_dismissed"
+
+private fun isDesktopVersionNoticeDismissed(context: Context): Boolean =
+    context.getSharedPreferences(VERSION_NOTICE_PREFS, Context.MODE_PRIVATE)
+        .getBoolean(KEY_DESKTOP_VERSION_NOTICE_DISMISSED, false)
+
+private fun dismissDesktopVersionNotice(context: Context) {
+    context.getSharedPreferences(VERSION_NOTICE_PREFS, Context.MODE_PRIVATE)
+        .edit()
+        .putBoolean(KEY_DESKTOP_VERSION_NOTICE_DISMISSED, true)
+        .apply()
+}
+
+@Composable
+private fun DesktopVersionNoticeDialog(
+    show: Boolean,
+    onDismissRequest: () -> Unit,
+    onGotIt: () -> Unit,
+    onDontShowAgain: () -> Unit,
+) {
+    WindowDialog(
+        show = show,
+        title = tr("desktopVersionNoticeTitle", "版本提示"),
+        summary = tr(
+            "desktopVersionNoticeMessage",
+            "需要桌面版本%1\$s",
+        ).format(RequiredVersions.DESKTOP_VERSION_NAME),
+        titleTextAlign = TextAlign.Start,
+        summaryTextAlign = TextAlign.Start,
+        onDismissRequest = onDismissRequest,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            GlassDialogButton(
+                modifier = Modifier.weight(1f),
+                onClick = onDontShowAgain,
+            ) {
+                Text(tr("versionNoticeDontShowAgain", "以后不再提示"))
+            }
+            GlassDialogButton(
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary(),
+                onClick = onGotIt,
+            ) {
+                Text(tr("versionNoticeGotIt", "我知道了"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraVersionNoticeDialog(
+    show: Boolean,
+    onDismiss: () -> Unit,
+) {
+    WindowDialog(
+        show = show,
+        title = tr("cameraVersionNoticeTitle", "版本提示"),
+        summary = tr(
+            "cameraVersionNoticeMessage",
+            "需要相机版本%1\$s",
+        ).format(RequiredVersions.CAMERA_VERSION_NAME),
+        titleTextAlign = TextAlign.Start,
+        summaryTextAlign = TextAlign.Start,
+        onDismissRequest = onDismiss,
+    ) {
+        GlassDialogButton(
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColorsPrimary(),
+            onClick = onDismiss,
+        ) {
+            Text(tr("versionNoticeGotIt", "我知道了"))
         }
     }
 }
@@ -14950,12 +15052,28 @@ private fun CameraSectionPage(section: PageId, c: CameraSettings, update: ((Came
     back,
     restartScopes = setOf(ScopeApplication.CAMERA, ScopeApplication.GALLERY, ScopeApplication.MEDIA_EDITOR),
 ) { p, scroll ->
+    val context = LocalContext.current
+    var showCameraVersionNotice by remember { mutableStateOf(false) }
     var showWatermarkModelDialog by remember { mutableStateOf(false) }
     var showCustomFocalLengthsDialog by remember { mutableStateOf(false) }
     var showWatermarkSuffixDialog by remember { mutableStateOf(false) }
+    CameraVersionNoticeDialog(
+        show = showCameraVersionNotice,
+        onDismiss = { showCameraVersionNotice = false },
+    )
     AppList(p, scroll, 28) {
         if (section == PageId.CAMERA_MAIN) item { Card(Modifier.fillMaxWidth(), cornerRadius = 22.5.dp) {
-        SwitchPreference(title = tr("\u542f\u7528\u76f8\u673a\u6a21\u5757", "\u542f\u7528\u76f8\u673a\u6a21\u5757"), checked = c.masterEnabled, onCheckedChange = { v -> update { it.copy(masterEnabled = v) } })
+        SwitchPreference(
+            title = tr("\u542f\u7528\u76f8\u673a\u6a21\u5757", "\u542f\u7528\u76f8\u673a\u6a21\u5757"),
+            checked = c.masterEnabled,
+            onCheckedChange = { v ->
+                if (v && !CameraVersionCompatibility.isSupported(context)) {
+                    showCameraVersionNotice = true
+                } else {
+                    update { it.copy(masterEnabled = v) }
+                }
+            },
+        )
         AnimatedVisibility(
             visible = c.masterEnabled,
             enter = expandVertically(tween(220)) + fadeIn(tween(180)),
