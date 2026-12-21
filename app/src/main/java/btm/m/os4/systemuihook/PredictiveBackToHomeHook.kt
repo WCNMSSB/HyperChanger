@@ -53,8 +53,29 @@ internal object PredictiveBackToHomeHook {
 
     private val installed = AtomicBoolean(false)
     @Volatile private var enabled = false
+    @Volatile private var moduleRef: HyperSystemUiModule? = null
     @Volatile private var prefListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     private val activeSession = AtomicReference<BackToHomeSession?>(null)
+    private val disabledLogged = AtomicBoolean(false)
+    private val safetyBlockedLogged = AtomicBoolean(false)
+
+    private fun logInfo(msg: String) {
+        val m = moduleRef
+        if (m != null) {
+            runCatching { HookModuleLogger.log(m, Log.INFO, TAG, msg) }
+        } else {
+            logInfo(msg)
+        }
+    }
+
+    private fun logWarn(msg: String, err: Throwable? = null) {
+        val m = moduleRef
+        if (m != null) {
+            runCatching { HookModuleLogger.log(m, Log.WARN, TAG, msg, err) }
+        } else {
+            logWarn(msg, err)
+        }
+    }
 
     private val animThread by lazy {
         HandlerThread("HyperChangerPredBackAnim").apply { start() }
@@ -188,7 +209,10 @@ internal object PredictiveBackToHomeHook {
     }
 
     fun install(module: HyperSystemUiModule, loader: ClassLoader, prefs: SharedPreferences) {
+        moduleRef = module
         enabled = readHomeLaunchAnimationSettings(prefs).predictiveBackToHome
+        disabledLogged.set(false)
+        safetyBlockedLogged.set(false)
         if (prefListener == null) {
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { shared, key ->
                 if (key == null || key == KEY_HOME_PREDICTIVE_BACK_TO_HOME) {
@@ -215,7 +239,16 @@ internal object PredictiveBackToHomeHook {
             .setExceptionMode(ExceptionMode.PROTECTIVE)
             .setId("hyperchanger:predictive-back-to-home")
             .intercept { chain ->
-                if (!enabled || !ModuleSafetyRuntime.allows(SafetySection.FRAMEWORK)) {
+                if (!enabled) {
+                    if (disabledLogged.compareAndSet(false, true)) {
+                        logInfo("startBackNavigation skipped: predictiveBackToHome=false")
+                    }
+                    return@intercept chain.proceed()
+                }
+                if (!ModuleSafetyRuntime.allows(SafetySection.FRAMEWORK)) {
+                    if (safetyBlockedLogged.compareAndSet(false, true)) {
+                        logWarn("startBackNavigation skipped: FRAMEWORK safety disabled")
+                    }
                     return@intercept chain.proceed()
                 }
                 val controller = chain.thisObject ?: return@intercept chain.proceed()
@@ -251,7 +284,7 @@ internal object PredictiveBackToHomeHook {
                 val prepareRemote = runCatching { api.infoIsPrepareRemote.invoke(info) as? Boolean }.getOrNull() ?: false
 
                 if (backType != TYPE_RETURN_TO_HOME || origCb == null || !prepareRemote) {
-                    Log.i(TAG, "startBackNavigation passthrough: type=$backType hasCb=${origCb != null} prepareRemote=$prepareRemote")
+                    logInfo("startBackNavigation passthrough: type=$backType hasCb=${origCb != null} prepareRemote=$prepareRemote")
                     session.markPassthrough()
                     return@intercept info
                 }
@@ -289,19 +322,19 @@ internal object PredictiveBackToHomeHook {
                 val started = startedResult.getOrNull() == true
                 if (!started) {
                     val err = startedResult.exceptionOrNull()
-                    Log.w(TAG, "startPredictiveBackAnimation failed: ret=${startedResult.getOrNull()} err=${err?.javaClass?.simpleName}:${err?.message}")
+                    logWarn("startPredictiveBackAnimation failed: ret=${startedResult.getOrNull()} err=${err?.javaClass?.simpleName}:${err?.message}")
                     runCatching { api.infoCallbackField.set(info, origCb) }
                     session.markPassthrough()
                     activeSession.compareAndSet(session, null)
                     return@intercept info
                 }
 
-                Log.i(TAG, "startPredictiveBackAnimation started (runnerParams=${api.runnerStartParamCount})")
+                logInfo("startPredictiveBackAnimation started (runnerParams=${api.runnerStartParamCount})")
                 session.armWatchdog()
                 info
             }
 
-        HookModuleLogger.log(module, Log.INFO, TAG, "Installed Android predictive back-to-home framework hook (runnerStartArgs=${api.runnerStartParamCount})")
+        HookModuleLogger.log(module, Log.INFO, TAG, "Installed Android predictive back-to-home framework hook (enabled=$enabled, runnerStartArgs=${api.runnerStartParamCount})")
     }
 
     private class BackToHomeSession(
@@ -394,7 +427,7 @@ internal object PredictiveBackToHomeHook {
                             }
                         }
                     } else {
-                        Log.i(TAG, "onAnimationStart: args=${api.runnerStartParamCount} apps=${targets?.size ?: -1} wallpapers=${wallpapers?.size ?: -1} hasToken=${openToken != null} hasFin=${finishedIface != null}")
+                        logInfo("onAnimationStart: args=${api.runnerStartParamCount} apps=${targets?.size ?: -1} wallpapers=${wallpapers?.size ?: -1} hasToken=${openToken != null} hasFin=${finishedIface != null}")
                         onAnimationStart(targets, openToken, finishedIface)
                     }
                     return true
@@ -489,7 +522,7 @@ internal object PredictiveBackToHomeHook {
                         }
                     }
                 }
-                Log.i(TAG, "onAnimationStart bound: closing=${closingLeash?.isValid == true} opening=${openingLeash?.isValid == true} size=${boundsWidth.toInt()}x${boundsHeight.toInt()}")
+                logInfo("onAnimationStart bound: closing=${closingLeash?.isValid == true} opening=${openingLeash?.isValid == true} size=${boundsWidth.toInt()}x${boundsHeight.toInt()}")
                 if (lastProgress > 0.001f) {
                     applyProgressLocked(lastProgress, lastTouchY, lastSwipeEdge)
                 }
@@ -505,6 +538,7 @@ internal object PredictiveBackToHomeHook {
                 lastSwipeEdge = edge
                 startRecorded = true
             }
+            logInfo("onBackStarted: edge=$edge y=${touchY.toInt()} closing=${closingLeash?.isValid == true}")
             runCatching { origCallback?.let { api.cbOnBackStarted.invoke(it, event) } }
         }
 
@@ -523,7 +557,7 @@ internal object PredictiveBackToHomeHook {
                     lastSwipeEdge = edge
                     if (!progressLogged && progress > 0.001f) {
                         progressLogged = true
-                        Log.i(TAG, "onBackProgressed first: p=$progress closing=${closingLeash?.isValid == true}")
+                        logInfo("onBackProgressed first: p=$progress closing=${closingLeash?.isValid == true}")
                     }
                     applyProgressLocked(progress, touchY, edge)
                 }
@@ -532,6 +566,7 @@ internal object PredictiveBackToHomeHook {
         }
 
         private fun onBackCancelled() {
+            logInfo("onBackCancelled: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
             runCatching { origCallback?.let { api.cbOnBackCancelled.invoke(it) } }
             val startScale: Float
             val startPosX: Float
@@ -561,6 +596,7 @@ internal object PredictiveBackToHomeHook {
         }
 
         private fun onBackInvoked() {
+            logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
             // Invoke the app's back callback first so WindowManager creates the real close transition.
             runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
             val startScale: Float
@@ -703,7 +739,7 @@ internal object PredictiveBackToHomeHook {
             animHandler.removeCallbacks(watchdog)
             synchronized(lock) {
                 if (finished) return
-                Log.w(TAG, "abort: reason=$reason progress=$lastProgress closing=${closingLeash?.isValid == true}")
+                logWarn("abort: reason=$reason progress=$lastProgress closing=${closingLeash?.isValid == true}")
                 finished = true
                 closingLeash?.let { if (it.isValid) applyTransform(it, 1f, 0f, 0f, 0f, 1f) }
                 val cb = finishedCallback
