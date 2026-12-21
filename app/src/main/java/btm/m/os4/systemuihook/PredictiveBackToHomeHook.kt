@@ -377,6 +377,7 @@ internal object PredictiveBackToHomeHook {
         private var startY = 0f
         private var startRecorded = false
         private var progressLogged = false
+        private var transformErrorLogged = false
         private var lastProgress = 0f
         private var lastTouchY = 0f
         private var lastSwipeEdge = 0
@@ -523,6 +524,13 @@ internal object PredictiveBackToHomeHook {
                     val leash = runCatching { api.targetLeashField.get(target) as? SurfaceControl }.getOrNull()
                     if (mode == MODE_CLOSING && leash != null && leash.isValid) {
                         closingLeash = leash
+                        runCatching {
+                            SurfaceControl.Transaction().use { tx ->
+                                tx.setAlpha(leash, 1f)
+                                tx.setVisibility(leash, true)
+                                tx.apply()
+                            }
+                        }
                         val rect = runCatching {
                             (api.targetScreenBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
                                 ?: (api.targetLocalBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
@@ -690,6 +698,11 @@ internal object PredictiveBackToHomeHook {
                     api.txSetCornerRadiusMethod.invoke(tx, leash, corner)
                     tx.setAlpha(leash, alpha.coerceIn(0f, 1f))
                     tx.apply()
+                }
+            }.onFailure { err ->
+                if (!transformErrorLogged) {
+                    transformErrorLogged = true
+                    logWarn("applyTransform failed: scale=$scale pos=($posX,$posY) corner=$corner alpha=$alpha", err)
                 }
             }
         }
