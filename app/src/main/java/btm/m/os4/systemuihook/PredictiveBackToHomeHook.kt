@@ -12,6 +12,7 @@ import android.os.Parcel
 import android.os.Parcelable
 import android.os.SystemClock
 import android.util.Log
+import android.util.SparseIntArray
 import android.view.SurfaceControl
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import java.lang.reflect.Field
@@ -91,6 +92,10 @@ internal object PredictiveBackToHomeHook {
             backNavControllerClass.getDeclaredField("mWindowManagerService").apply { isAccessible = true }
         }.getOrNull()
 
+        val globalLockField: Field? = runCatching {
+            wmsField?.type?.getField("mGlobalLock")
+        }.getOrNull()
+
         val adapterCtor = backAdapterClass.getConstructor(backRunnerClass)
         val adapterGetRunner: Method = backAdapterClass.getMethod("getRunner")
         val adapterUpdateSupported: Method = backAdapterClass.getMethod("updateSupportedAnimators", ArrayList::class.java)
@@ -159,8 +164,9 @@ internal object PredictiveBackToHomeHook {
 
         val runnerOnAnimationCancelled: Method = backRunnerClass.getMethod("onAnimationCancelled")
         val runnerOnAnimationStart: Method? = runCatching {
-            backRunnerClass.methods.firstOrNull { it.name == "onAnimationStart" && it.parameterCount == 3 }
+            backRunnerClass.methods.firstOrNull { it.name == "onAnimationStart" && it.parameterCount in 3..4 }
         }.getOrNull()
+        val runnerStartParamCount: Int = runnerOnAnimationStart?.parameterCount ?: 3
 
         val txSetMatrixMethod: Method = SurfaceControl.Transaction::class.java.getMethod(
             "setMatrix",
@@ -225,8 +231,13 @@ internal object PredictiveBackToHomeHook {
                         f.setInt(newAdapter, f.getInt(origAdapter))
                     }
                     val supported = ArrayList<Int>()
-                    val origSupported = api.adapterSupportedField?.get(origAdapter) as? IntArray
-                    origSupported?.forEach { supported.add(it) }
+                    when (val origSupported = api.adapterSupportedField?.get(origAdapter)) {
+                        is IntArray -> origSupported.forEach { supported.add(it) }
+                        is SparseIntArray -> for (i in 0 until origSupported.size()) supported.add(origSupported.keyAt(i))
+                        is Collection<*> -> origSupported.forEach { item ->
+                            if (item is Int) supported.add(item)
+                        }
+                    }
                     if (!supported.contains(TYPE_RETURN_TO_HOME)) {
                         supported.add(TYPE_RETURN_TO_HOME)
                     }
@@ -240,6 +251,7 @@ internal object PredictiveBackToHomeHook {
                 val prepareRemote = runCatching { api.infoIsPrepareRemote.invoke(info) as? Boolean }.getOrNull() ?: false
 
                 if (backType != TYPE_RETURN_TO_HOME || origCb == null || !prepareRemote) {
+                    Log.i(TAG, "startBackNavigation passthrough: type=$backType hasCb=${origCb != null} prepareRemote=$prepareRemote")
                     session.markPassthrough()
                     return@intercept info
                 }
@@ -261,19 +273,35 @@ internal object PredictiveBackToHomeHook {
                     return@intercept info
                 }
 
-                val started = runCatching { api.startPredictiveBackMethod.invoke(controller) as? Boolean }.getOrDefault(false)
-                if (started != true) {
+                val startedResult = runCatching {
+                    val wms = api.wmsField?.get(controller)
+                    val globalLock = if (wms != null) {
+                        api.globalLockField?.get(wms) ?: runCatching { wms.javaClass.getField("mGlobalLock").get(wms) }.getOrNull()
+                    } else null
+                    if (globalLock != null) {
+                        synchronized(globalLock) {
+                            api.startPredictiveBackMethod.invoke(controller) as? Boolean
+                        }
+                    } else {
+                        api.startPredictiveBackMethod.invoke(controller) as? Boolean
+                    }
+                }
+                val started = startedResult.getOrNull() == true
+                if (!started) {
+                    val err = startedResult.exceptionOrNull()
+                    Log.w(TAG, "startPredictiveBackAnimation failed: ret=${startedResult.getOrNull()} err=${err?.javaClass?.simpleName}:${err?.message}")
                     runCatching { api.infoCallbackField.set(info, origCb) }
                     session.markPassthrough()
                     activeSession.compareAndSet(session, null)
                     return@intercept info
                 }
 
+                Log.i(TAG, "startPredictiveBackAnimation started (runnerParams=${api.runnerStartParamCount})")
                 session.armWatchdog()
                 info
             }
 
-        HookModuleLogger.log(module, Log.INFO, TAG, "Installed Android predictive back-to-home framework hook")
+        HookModuleLogger.log(module, Log.INFO, TAG, "Installed Android predictive back-to-home framework hook (runnerStartArgs=${api.runnerStartParamCount})")
     }
 
     private class BackToHomeSession(
@@ -295,6 +323,7 @@ internal object PredictiveBackToHomeHook {
 
         private var startY = 0f
         private var startRecorded = false
+        private var progressLogged = false
         private var lastProgress = 0f
         private var lastTouchY = 0f
         private var lastSwipeEdge = 0
@@ -334,8 +363,17 @@ internal object PredictiveBackToHomeHook {
                 }
                 if (code == api.txRunnerOnAnimationStart) {
                     data.enforceInterface(DESCRIPTOR_BACK_RUNNER)
+                    val isFourArg = api.runnerStartParamCount == 4
                     val targets = data.createTypedArray(api.remoteTargetCreator)
-                    val openToken = data.readStrongBinder()
+                    var wallpapers: Array<Any?>? = null
+                    var nonApps: Array<Any?>? = null
+                    var openToken: IBinder? = null
+                    if (isFourArg) {
+                        wallpapers = data.createTypedArray(api.remoteTargetCreator)
+                        nonApps = data.createTypedArray(api.remoteTargetCreator)
+                    } else {
+                        openToken = data.readStrongBinder()
+                    }
                     val finishedBinder = data.readStrongBinder()
                     val finishedIface = finishedBinder?.let {
                         runCatching { api.finishedAsInterface.invoke(null, it) }.getOrNull()
@@ -343,17 +381,20 @@ internal object PredictiveBackToHomeHook {
                     if (passthrough) {
                         runCatching {
                             if (origRunner != null && api.runnerOnAnimationStart != null) {
-                                val typedArray = java.lang.reflect.Array.newInstance(
-                                    api.remoteTargetClass,
-                                    targets?.size ?: 0,
-                                )
-                                targets?.forEachIndexed { i, item ->
-                                    java.lang.reflect.Array.set(typedArray, i, item)
+                                fun toTyped(srcArr: Array<Any?>?): Any {
+                                    val arr = java.lang.reflect.Array.newInstance(api.remoteTargetClass, srcArr?.size ?: 0)
+                                    srcArr?.forEachIndexed { i, item -> java.lang.reflect.Array.set(arr, i, item) }
+                                    return arr
                                 }
-                                api.runnerOnAnimationStart.invoke(origRunner, typedArray, openToken, finishedIface)
+                                if (isFourArg) {
+                                    api.runnerOnAnimationStart.invoke(origRunner, toTyped(targets), toTyped(wallpapers), toTyped(nonApps), finishedIface)
+                                } else {
+                                    api.runnerOnAnimationStart.invoke(origRunner, toTyped(targets), openToken, finishedIface)
+                                }
                             }
                         }
                     } else {
+                        Log.i(TAG, "onAnimationStart: args=${api.runnerStartParamCount} apps=${targets?.size ?: -1} wallpapers=${wallpapers?.size ?: -1} hasToken=${openToken != null} hasFin=${finishedIface != null}")
                         onAnimationStart(targets, openToken, finishedIface)
                     }
                     return true
@@ -448,6 +489,7 @@ internal object PredictiveBackToHomeHook {
                         }
                     }
                 }
+                Log.i(TAG, "onAnimationStart bound: closing=${closingLeash?.isValid == true} opening=${openingLeash?.isValid == true} size=${boundsWidth.toInt()}x${boundsHeight.toInt()}")
                 if (lastProgress > 0.001f) {
                     applyProgressLocked(lastProgress, lastTouchY, lastSwipeEdge)
                 }
@@ -479,6 +521,10 @@ internal object PredictiveBackToHomeHook {
                     lastProgress = progress
                     lastTouchY = touchY
                     lastSwipeEdge = edge
+                    if (!progressLogged && progress > 0.001f) {
+                        progressLogged = true
+                        Log.i(TAG, "onBackProgressed first: p=$progress closing=${closingLeash?.isValid == true}")
+                    }
                     applyProgressLocked(progress, touchY, edge)
                 }
             }
@@ -657,6 +703,7 @@ internal object PredictiveBackToHomeHook {
             animHandler.removeCallbacks(watchdog)
             synchronized(lock) {
                 if (finished) return
+                Log.w(TAG, "abort: reason=$reason progress=$lastProgress closing=${closingLeash?.isValid == true}")
                 finished = true
                 closingLeash?.let { if (it.isValid) applyTransform(it, 1f, 0f, 0f, 0f, 1f) }
                 val cb = finishedCallback
