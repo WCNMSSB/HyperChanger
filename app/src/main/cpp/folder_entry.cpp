@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -220,6 +221,82 @@ void seed_solidified_assets_if_missing() {
         "Seeded solidified fallback configs from %s", apk_path.c_str());
 }
 
+std::atomic<bool> crash_guard_armed{false};
+
+std::string home_files_dir() {
+    return "/data/user/" + std::to_string(getuid() / 100000) + "/com.miui.home/files";
+}
+
+void write_guard_counter(const std::string &path, int count, long long ts) {
+    FILE *out = std::fopen(path.c_str(), "w");
+    if (out == nullptr) return;
+    std::fprintf(out, "%d %lld\n", count, ts);
+    std::fflush(out);
+    std::fclose(out);
+    chmod(path.c_str(), 0600);
+}
+
+void *crash_guard_reset_thread(void *arg) {
+    auto *guard_path = static_cast<std::string *>(arg);
+    sleep(15);
+    const long long now = static_cast<long long>(std::time(nullptr));
+    write_guard_counter(*guard_path, 0, now);
+    delete guard_path;
+    return nullptr;
+}
+
+bool check_and_arm_home_crash_guard() {
+    if (getuid() < 10000) return false;
+    if (hc_home_auto_safe_active()) {
+        __android_log_print(ANDROID_LOG_WARN, "HyperChangerFolder",
+            "Auto safe mode active (hc_home_auto_safe present); skipping native hooks");
+        return false;
+    }
+    if (crash_guard_armed.exchange(true, std::memory_order_acq_rel)) return true;
+
+    const std::string dir = home_files_dir();
+    mkdir(dir.c_str(), 0700);
+    const std::string guard_path = dir + "/hc_home_crash_guard";
+    const std::string safe_flag_path = dir + "/hc_home_auto_safe";
+    const long long now = static_cast<long long>(std::time(nullptr));
+
+    int count = 0;
+    long long last_ts = 0;
+    if (FILE *in = std::fopen(guard_path.c_str(), "r")) {
+        if (std::fscanf(in, "%d %lld", &count, &last_ts) != 2) {
+            count = 0;
+            last_ts = 0;
+        }
+        std::fclose(in);
+    }
+    if (last_ts <= 0 || now < last_ts || (now - last_ts) > 90) {
+        count = 0;
+    }
+    ++count;
+    write_guard_counter(guard_path, count, now);
+
+    if (count >= 3) {
+        if (FILE *flag = std::fopen(safe_flag_path.c_str(), "w")) {
+            std::fprintf(flag, "%lld %d\n", now, count);
+            std::fflush(flag);
+            std::fclose(flag);
+            chmod(safe_flag_path.c_str(), 0600);
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "HyperChangerFolder",
+            "Crash loop detected (%d restarts within 90s); entering auto safe mode", count);
+        return false;
+    }
+
+    auto *arg = new std::string(guard_path);
+    pthread_t tid{};
+    if (pthread_create(&tid, nullptr, crash_guard_reset_thread, arg) == 0) {
+        pthread_detach(tid);
+    } else {
+        delete arg;
+    }
+    return true;
+}
+
 void start_in_child() {
     // No thread or allocator activity in the process that will fork launchers.
     // A forked launcher still executes hyos_spawner. Its PID, unlike its exe,
@@ -230,6 +307,7 @@ void start_in_child() {
         : (launcher() && (!spawner() || getpid() != entry_pid || getuid() >= 10000));
     if (is_launcher_proc) {
         seed_solidified_assets_if_missing();
+        if (!check_and_arm_home_crash_guard()) return;
         if (!hc_native_features_allowed()) return;
         start_folder_spacing();
         start_dock_native_reveal(reveal_hook);
