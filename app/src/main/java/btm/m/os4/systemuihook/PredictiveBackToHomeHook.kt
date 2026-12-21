@@ -13,6 +13,7 @@ import android.os.Parcelable
 import android.os.SystemClock
 import android.util.Log
 import android.util.SparseIntArray
+import java.io.File
 import android.view.SurfaceControl
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import java.lang.reflect.Field
@@ -59,21 +60,39 @@ internal object PredictiveBackToHomeHook {
     private val disabledLogged = AtomicBoolean(false)
     private val safetyBlockedLogged = AtomicBoolean(false)
 
+    private val traceLock = Any()
+    private val traceFile = File("/data/system/hc_predback.log")
+
+    private fun writeTrace(level: String, msg: String, err: Throwable? = null) {
+        runCatching {
+            synchronized(traceLock) {
+                if (traceFile.exists() && traceFile.length() > 65_536L) {
+                    traceFile.writeText("")
+                }
+                val ts = SystemClock.uptimeMillis()
+                val suffix = if (err != null) " err=${err.javaClass.simpleName}:${err.message}" else ""
+                traceFile.appendText("[$ts][$level] $msg$suffix\n")
+            }
+        }
+    }
+
     private fun logInfo(msg: String) {
+        writeTrace("I", msg)
         val m = moduleRef
         if (m != null) {
             runCatching { HookModuleLogger.log(m, Log.INFO, TAG, msg) }
         } else {
-            logInfo(msg)
+            Log.i(TAG, msg)
         }
     }
 
     private fun logWarn(msg: String, err: Throwable? = null) {
+        writeTrace("W", msg, err)
         val m = moduleRef
         if (m != null) {
             runCatching { HookModuleLogger.log(m, Log.WARN, TAG, msg, err) }
         } else {
-            logWarn(msg, err)
+            Log.w(TAG, msg, err)
         }
     }
 
@@ -224,14 +243,15 @@ internal object PredictiveBackToHomeHook {
         }
         if (!installed.compareAndSet(false, true)) return
 
+        logInfo("install() called: enabled=$enabled safetyFramework=${ModuleSafetyRuntime.allows(SafetySection.FRAMEWORK)}")
         val api = runCatching { FrameworkApi(loader) }.onFailure { error ->
             installed.set(false)
-            HookModuleLogger.log(module, Log.WARN, TAG, "Could not resolve predictive back framework APIs", error)
+            logWarn("Could not resolve predictive back framework APIs", error)
         }.getOrNull() ?: return
 
         if (api.startPredictiveBackMethod == null) {
             installed.set(false)
-            HookModuleLogger.log(module, Log.WARN, TAG, "BackNavigationController.startPredictiveBackAnimation not found")
+            logWarn("BackNavigationController.startPredictiveBackAnimation not found")
             return
         }
 
@@ -334,7 +354,7 @@ internal object PredictiveBackToHomeHook {
                 info
             }
 
-        HookModuleLogger.log(module, Log.INFO, TAG, "Installed Android predictive back-to-home framework hook (enabled=$enabled, runnerStartArgs=${api.runnerStartParamCount})")
+        logInfo("Installed Android predictive back-to-home framework hook (enabled=$enabled, runnerStartArgs=${api.runnerStartParamCount})")
     }
 
     private class BackToHomeSession(
