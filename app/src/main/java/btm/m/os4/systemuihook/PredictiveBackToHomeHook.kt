@@ -355,12 +355,21 @@ internal object PredictiveBackToHomeHook {
                 } else null
 
                 val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+                fun isIgnoredOverlay(text: String): Boolean {
+                    val lower = text.lowercase()
+                    return lower.contains("dim layer") ||
+                        lower.contains("dimlayer") ||
+                        lower.contains("inputsink") ||
+                        lower.contains("input sink")
+                }
+
                 fun showContainerTree(node: Any?, depth: Int, targetList: MutableList<SurfaceControl>) {
                     if (node == null || depth > 5 || !visited.add(node)) return
+                    if (isIgnoredOverlay(node.toString())) return
                     val getSc = findMethodInHierarchy(node.javaClass, "getSurfaceControl")
                     val sc = (getSc?.invoke(node) as? SurfaceControl)
                         ?: (findFieldInHierarchy(node.javaClass, "mSurfaceControl")?.get(node) as? SurfaceControl)
-                    if (sc != null && sc.isValid && seenSc.add(sc)) {
+                    if (sc != null && sc.isValid && !isIgnoredOverlay(sc.toString()) && seenSc.add(sc)) {
                         tx.setVisibility(sc, true)
                         tx.setAlpha(sc, 1f)
                         targetList.add(sc)
@@ -385,16 +394,22 @@ internal object PredictiveBackToHomeHook {
                     if (wc != null) {
                         val tokens = findFieldInHierarchy(wc.javaClass, "mWallpaperTokens")?.get(wc) as? Iterable<*>
                         if (tokens != null) {
+                            val allTokens = ArrayList<Any>()
                             for (token in tokens) {
                                 if (token == null) continue
-                                val tokenText = token.toString().lowercase()
+                                allTokens.add(token)
                                 val childrenPreview = (findFieldInHierarchy(token.javaClass, "mChildren")?.get(token) as? List<*>)
                                     ?.joinToString(" ") { it?.toString()?.lowercase() ?: "" } ?: ""
-                                if (tokenText.contains("lock") || childrenPreview.contains("wrapper-lock") || childrenPreview.contains("-lock")) {
+                                if (childrenPreview.contains("wrapper-lock")) {
                                     skippedLock++
                                     continue
                                 }
                                 showContainerTree(token, 0, wpList)
+                            }
+                            if (wpList.isEmpty() && allTokens.isNotEmpty()) {
+                                for (token in allTokens) {
+                                    showContainerTree(token, 0, wpList)
+                                }
                             }
                         }
                     }
@@ -742,11 +757,7 @@ internal object PredictiveBackToHomeHook {
                                 val revealed = api.collectAndRevealHomeAndWallpaper(controller, taskId, tx)
                                 homeSurfaces = revealed.home
                                 wpSurfaces = revealed.wallpaper
-                                for (wSc in revealed.wallpaper) {
-                                    if (wSc.isValid && activeOpen.isValid) {
-                                        api.txSetRelativeLayerMethod?.invoke(tx, activeOpen, wSc, 1)
-                                    }
-                                }
+                                // Leave wallpaper/home native Z-order intact so HyperOS 4 does not hide wallpaper.
                                 tx.apply()
                                 logInfo("revealHome(task=$taskId): ${revealed.info}")
                             }
@@ -845,12 +856,11 @@ internal object PredictiveBackToHomeHook {
 
         private fun onBackInvoked() {
             logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
-            // Invoke the app's back callback first so WindowManager creates the real close transition.
-            runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
             val startScale: Float
             val startPosX: Float
             val startPosY: Float
             val startCorner: Float
+            val endScale: Float
             val targetX: Float
             val targetY: Float
             synchronized(lock) {
@@ -859,22 +869,24 @@ internal object PredictiveBackToHomeHook {
                 startPosX = lastPosX
                 startPosY = lastPosY
                 startCorner = lastCorner
-                val endScale = (startScale * 0.88f).coerceAtLeast(0.72f)
+                endScale = (startScale * 0.72f).coerceAtLeast(0.55f)
                 val dir = if (lastSwipeEdge == 0) 1f else -1f
-                targetX = (boundsWidth - boundsWidth * endScale) * 0.5f + dir * boundsWidth * 0.06f
-                targetY = (boundsHeight - boundsHeight * endScale) * 0.5f + boundsHeight * 0.02f
+                targetX = (boundsWidth - boundsWidth * endScale) * 0.5f + dir * boundsWidth * 0.08f
+                targetY = (boundsHeight - boundsHeight * endScale) * 0.5f + boundsHeight * 0.03f
             }
+            // Animate away from the current predictive-back window first; invoke the app's
+            // back callback in complete() once alpha reaches 0 so WM doesn't snap back to fullscreen.
             animateSettlement(
-                durationMs = 140L,
+                durationMs = 160L,
                 triggerBack = true,
                 fromScale = startScale,
-                toScale = (startScale * 0.88f).coerceAtLeast(0.72f),
+                toScale = endScale,
                 fromX = startPosX,
                 toX = targetX,
                 fromY = startPosY,
                 toY = targetY,
                 fromCorner = startCorner,
-                toCorner = max(startCorner, 110f),
+                toCorner = max(startCorner, 120f),
                 fromAlpha = 1f,
                 toAlpha = 0f,
             )
@@ -893,7 +905,7 @@ internal object PredictiveBackToHomeHook {
             val posX = baseX + shiftX
             val posY = baseY + shiftY
             val corner = (112f * p) / scale.coerceAtLeast(0.1f)
-            val homeScale = 1.06f - 0.06f * p
+            val homeScale = 1.04f - 0.04f * p
 
             lastScale = scale
             lastPosX = posX
@@ -948,12 +960,7 @@ internal object PredictiveBackToHomeHook {
                             }
                             tx.setPosition(oSc, hx, hy)
                         }
-                        if (wps.isNotEmpty() && api.txSetRelativeLayerMethod != null) {
-                            val firstWp = wps[0]
-                            if (firstWp.isValid) {
-                                runCatching { api.txSetRelativeLayerMethod?.invoke(tx, oSc, firstWp, 1) }
-                            }
-                        }
+                        // Do not re-parent home relative to wallpaper each frame; it breaks wallpaper visibility on HyperOS 4.
                         runCatching { api.txSetRelativeLayerMethod?.invoke(tx, leash, oSc, 1) }
                     }
                     tx.setVisibility(leash, true)
@@ -1010,7 +1017,7 @@ internal object PredictiveBackToHomeHook {
                         val y = fromY + (toY - fromY) * eased
                         val c = fromCorner + (toCorner - fromCorner) * eased
                         val a = fromAlpha + (toAlpha - fromAlpha) * eased
-                        val hs = if (triggerBack) (lastHomeScale + (1f - lastHomeScale) * eased) else (lastHomeScale + (1.06f - lastHomeScale) * eased)
+                        val hs = if (triggerBack) (lastHomeScale + (1f - lastHomeScale) * eased) else (lastHomeScale + (1.04f - lastHomeScale) * eased)
                         applyTransform(leash, s, x, y, c, a, hs)
                     }
                     if (t < 1f) {
@@ -1055,6 +1062,9 @@ internal object PredictiveBackToHomeHook {
                 homeSurfaces = emptyList()
                 wpSurfaces = emptyList()
                 lastHomeScale = 1f
+                if (triggerBack) {
+                    runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
+                }
                 notifyFinishedLocked(triggerBack, cb, token)
                 if (triggerBack && scToReset != null) {
                     animHandler.postDelayed({
@@ -1074,7 +1084,7 @@ internal object PredictiveBackToHomeHook {
                                 }
                             }
                         }
-                    }, 450L)
+                    }, 500L)
                 }
             }
             activeSession.compareAndSet(this, null)
