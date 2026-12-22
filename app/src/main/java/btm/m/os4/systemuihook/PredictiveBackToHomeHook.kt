@@ -854,10 +854,46 @@ internal object PredictiveBackToHomeHook {
             )
         }
 
+        private fun writeHandoffForHome() {
+            val s: Float
+            val px: Float
+            val py: Float
+            val cornerPx: Float
+            val bw: Float
+            val bh: Float
+            synchronized(lock) {
+                s = lastScale.coerceIn(0.45f, 1.0f)
+                px = lastPosX
+                py = lastPosY
+                cornerPx = (lastCorner * s).coerceIn(0f, 260f)
+                bw = boundsWidth
+                bh = boundsHeight
+            }
+            if (s >= 0.995f) return
+            val nowMs = SystemClock.uptimeMillis()
+            val payload = "$nowMs $s $px $py $cornerPx $bw $bh\n"
+            val paths = arrayOf(
+                "/data/system/hc_predback_handoff",
+                "/data/user/0/com.miui.home/files/hc_predback_handoff",
+            )
+            var wrote = ""
+            for (p in paths) {
+                runCatching {
+                    val f = java.io.File(p)
+                    f.writeText(payload)
+                    f.setReadable(true, false)
+                    f.setWritable(true, true)
+                    wrote += if (wrote.isEmpty()) p else ",$p"
+                }
+            }
+            logInfo("handoff wrote=[$wrote] ms=$nowMs s=$s x=${px.toInt()} y=${py.toInt()} c=${cornerPx.toInt()}")
+        }
+
         private fun onBackInvoked() {
             logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
-            // Finish synchronously without delaying origCallback or leaving the inner Task SC
-            // shrunk inside HyperOS Launcher's own close-to-icon transition leash.
+            // Publish the current shrunk window rect so com.miui.home's startSFAnimation
+            // begins its native 120Hz close-to-icon spring from this exact predictive-back pose.
+            writeHandoffForHome()
             complete(triggerBack = true)
         }
 

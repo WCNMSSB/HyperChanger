@@ -876,10 +876,153 @@ void hooked_on_sf_anim_status(void *listener, int status, int anim_id) {
     }
 }
 
+struct PredBackHandoff {
+    bool valid = false;
+    int64_t ts_ms = 0;
+    float scale = 1.0f;
+    float pos_x = 0.0f;
+    float pos_y = 0.0f;
+    float corner_px = 0.0f;
+    float bounds_w = 0.0f;
+    float bounds_h = 0.0f;
+};
+
+std::mutex g_handoff_mutex;
+PredBackHandoff g_active_handoff{};
+int64_t g_active_handoff_first_use_ms = 0;
+int64_t g_last_handoff_log_ms = 0;
+
+bool read_predback_handoff(int64_t now_ms, PredBackHandoff &out) {
+    // Allow sibling app + icon layers within 280ms to share the same handoff.
+    {
+        std::lock_guard<std::mutex> lock(g_handoff_mutex);
+        if (g_active_handoff.valid &&
+            now_ms >= g_active_handoff_first_use_ms &&
+            (now_ms - g_active_handoff_first_use_ms) <= 280) {
+            out = g_active_handoff;
+            return true;
+        }
+    }
+
+    const char *kHandoffPaths[] = {
+        "/data/system/hc_predback_handoff",
+        "/data/user/0/com.miui.home/files/hc_predback_handoff",
+    };
+
+    PredBackHandoff best{};
+    for (const char *path : kHandoffPaths) {
+        FILE *fp = std::fopen(path, "r");
+        if (fp == nullptr) continue;
+        char buf[192] = {};
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+        std::fclose(fp);
+        if (n == 0) continue;
+
+        long long ts = 0;
+        float s = 1.0f, px = 0.0f, py = 0.0f, c = 0.0f, bw = 0.0f, bh = 0.0f;
+        if (std::sscanf(buf, "%lld %f %f %f %f %f %f", &ts, &s, &px, &py, &c, &bw, &bh) == 7) {
+            const int64_t age = now_ms - static_cast<int64_t>(ts);
+            if (age >= -200 && age <= 1200 && s >= 0.45f && s < 0.995f && bw >= 200.0f && bh >= 200.0f) {
+                if (!best.valid || static_cast<int64_t>(ts) > best.ts_ms) {
+                    best.valid = true;
+                    best.ts_ms = static_cast<int64_t>(ts);
+                    best.scale = s;
+                    best.pos_x = px;
+                    best.pos_y = py;
+                    best.corner_px = std::clamp(c, 0.0f, 260.0f);
+                    best.bounds_w = bw;
+                    best.bounds_h = bh;
+                }
+            }
+        }
+    }
+
+    if (!best.valid) return false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_handoff_mutex);
+        if (g_active_handoff.valid && g_active_handoff.ts_ms == best.ts_ms) {
+            if ((now_ms - g_active_handoff_first_use_ms) > 280) {
+                return false;
+            }
+            out = g_active_handoff;
+            return true;
+        }
+        g_active_handoff = best;
+        g_active_handoff_first_use_ms = now_ms;
+        out = best;
+    }
+    return true;
+}
+
+bool apply_predback_handoff_start(void *raw_params, const PredBackHandoff &h, ParsedSfAnim &parsed) {
+    if (raw_params == nullptr || !h.valid) return false;
+    auto *base = static_cast<uint8_t *>(raw_params);
+    const uint8_t *node = nullptr;
+    std::memcpy(&node, base + 0x10, sizeof(node));
+    const uint8_t *end_node = base + 0x18;
+    uint32_t map_size = 0;
+    std::memcpy(&map_size, base + 0x20, sizeof(map_size));
+    if (node == nullptr || map_size == 0 || map_size > 64) return false;
+
+    const float new_w = h.bounds_w * h.scale;
+    const float new_h = h.bounds_h * h.scale;
+    const float new_cx = h.pos_x + new_w * 0.5f;
+    const float new_cy = h.pos_y + new_h * 0.5f;
+
+    uint32_t visited = 0;
+    while (node != nullptr && node != end_node && visited < 64) {
+        ++visited;
+        const std::string_view key = read_libcxx_string(node + 0x20);
+        uint8_t *prop_ptr = nullptr;
+        std::memcpy(&prop_ptr, node + 0x38, sizeof(prop_ptr));
+        if (prop_ptr != nullptr && !key.empty()) {
+            if (key == "width") {
+                std::memcpy(prop_ptr + 0x10, &new_w, sizeof(float));
+                parsed.width.start = new_w;
+            } else if (key == "height") {
+                std::memcpy(prop_ptr + 0x10, &new_h, sizeof(float));
+                parsed.height.start = new_h;
+            } else if (key == "centerX") {
+                std::memcpy(prop_ptr + 0x10, &new_cx, sizeof(float));
+                parsed.center_x.start = new_cx;
+            } else if (key == "centerY") {
+                std::memcpy(prop_ptr + 0x10, &new_cy, sizeof(float));
+                parsed.center_y.start = new_cy;
+            } else if (is_corner_key(key)) {
+                std::memcpy(prop_ptr + 0x10, &h.corner_px, sizeof(float));
+                if (key == "cornerTLX" || key == "radius") {
+                    parsed.corner.start = h.corner_px;
+                }
+            }
+        }
+        node = rb_next(node, end_node);
+    }
+    return true;
+}
+
 void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_params) {
     const uint64_t calls = g_start_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     const LaunchCurveConfig cfg = read_curve_config();
-    if (!cfg.enabled || sp_sc == nullptr || sp_params == nullptr) {
+    if (sp_sc == nullptr || sp_params == nullptr) {
+        return g_orig_start_sf(tx, sp_sc, sp_params);
+    }
+    if (!cfg.enabled) {
+        void *raw_params = *static_cast<void *const *>(sp_params);
+        if (raw_params != nullptr) {
+            ParsedSfAnim p_only{};
+            if (parse_and_rewrite_sf_animation_params(raw_params, cfg, p_only, false)) {
+                const bool is_open_only = p_only.width.end > p_only.width.start;
+                const bool is_app_icon_only = (p_only.anim_type == 1 || p_only.anim_type == 2);
+                if (!is_open_only && is_app_icon_only) {
+                    PredBackHandoff handoff{};
+                    const int64_t now_ms = monotonic_ms();
+                    if (read_predback_handoff(now_ms, handoff)) {
+                        apply_predback_handoff_start(raw_params, handoff, p_only);
+                    }
+                }
+            }
+        }
         return g_orig_start_sf(tx, sp_sc, sp_params);
     }
 
@@ -898,14 +1041,37 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
         return g_orig_start_sf(tx, sp_sc, sp_params);
     }
 
-    const float dw = std::fabs(parsed.width.end - parsed.width.start);
-    const float dh = std::fabs(parsed.height.end - parsed.height.start);
     const bool is_open = parsed.width.end > parsed.width.start;
     // Verified statically in /system_ext/lib64/libsurfaceflinger.so (executeSFAnimation @ 0x40ff28):
     //   animType == 1 -> LayerSnapshot::executeIconAnim (scaleY = cur_h / validIconHeight)
     //   animType == 2 -> LayerSnapshot::executeAppAnim  (scaleY = cur_h / full_h)
     const bool is_icon_layer = (parsed.anim_type == 1);
     const bool is_app_or_icon_anim = (parsed.anim_type == 1 || parsed.anim_type == 2);
+
+    if (!is_open && is_app_or_icon_anim) {
+        PredBackHandoff handoff{};
+        const int64_t now_ms = monotonic_ms();
+        if (read_predback_handoff(now_ms, handoff)) {
+            if (apply_predback_handoff_start(raw_params, handoff, parsed)) {
+                if ((now_ms - g_last_handoff_log_ms) > 100) {
+                    g_last_handoff_log_ms = now_ms;
+                    __android_log_print(
+                        ANDROID_LOG_INFO,
+                        kTag,
+                        "Applied predback handoff: type=%d age=%lldms s=%.3f pos=(%.0f,%.0f) c=%.0f",
+                        parsed.anim_type,
+                        static_cast<long long>(now_ms - handoff.ts_ms),
+                        handoff.scale,
+                        handoff.pos_x,
+                        handoff.pos_y,
+                        handoff.corner_px);
+                }
+            }
+        }
+    }
+
+    const float dw = std::fabs(parsed.width.end - parsed.width.start);
+    const float dh = std::fabs(parsed.height.end - parsed.height.start);
 
     // Always invoke the real SurfaceFlinger hardware animation first!
     void *result = g_orig_start_sf(tx, sp_sc, sp_params);
