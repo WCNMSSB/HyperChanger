@@ -329,40 +329,47 @@ internal object PredictiveBackToHomeHook {
             }
         }
 
-        fun revealHomeAndWallpaper(controller: Any, openTaskId: Int, tx: SurfaceControl.Transaction): String {
+        fun collectAndRevealHomeAndWallpaper(
+            controller: Any,
+            openTaskId: Int,
+            tx: SurfaceControl.Transaction,
+        ): Pair<List<SurfaceControl>, String> {
+            val collected = ArrayList<SurfaceControl>()
+            val seenSc = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<SurfaceControl, Boolean>())
             var homeCount = 0
             var wpCount = 0
             var errMsg: String? = null
             try {
-                val wms = wmsField?.get(controller) ?: return "wms=null"
+                val wms = wmsField?.get(controller) ?: return Pair(collected, "wms=null")
                 val rootField = wmsRootField ?: findFieldInHierarchy(wms.javaClass, "mRoot")
-                val root = rootField?.get(wms) ?: return "mRoot=null"
+                val root = rootField?.get(wms) ?: return Pair(collected, "mRoot=null")
                 val anyTask1 = findMethodInHierarchy(root.javaClass, "anyTaskForId", Int::class.javaPrimitiveType!!)
                 val task = if (anyTask1 != null && openTaskId > 0) {
                     anyTask1.invoke(root, openTaskId)
                 } else null
 
                 val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
-                fun showContainerTree(node: Any?, depth: Int) {
-                    if (node == null || depth > 4 || !visited.add(node)) return
+                fun showContainerTree(node: Any?, depth: Int, isWp: Boolean) {
+                    if (node == null || depth > 5 || !visited.add(node)) return
                     val getSc = findMethodInHierarchy(node.javaClass, "getSurfaceControl")
                     val sc = (getSc?.invoke(node) as? SurfaceControl)
                         ?: (findFieldInHierarchy(node.javaClass, "mSurfaceControl")?.get(node) as? SurfaceControl)
-                    if (sc != null && sc.isValid) {
+                    if (sc != null && sc.isValid && seenSc.add(sc)) {
                         tx.setVisibility(sc, true)
                         tx.setAlpha(sc, 1f)
-                        homeCount++
+                        collected.add(sc)
+                        if (isWp) wpCount++ else homeCount++
                     }
                     val children = findFieldInHierarchy(node.javaClass, "mChildren")?.get(node) as? List<*>
                     if (children != null) {
                         for (child in children) {
-                            showContainerTree(child, depth + 1)
+                            showContainerTree(child, depth + 1, isWp)
                         }
                     }
                 }
 
                 if (task != null) {
-                    showContainerTree(task, 0)
+                    showContainerTree(task, 0, false)
                 }
 
                 val dc = task?.let { findMethodInHierarchy(it.javaClass, "getDisplayContent")?.invoke(it) }
@@ -374,27 +381,7 @@ internal object PredictiveBackToHomeHook {
                         val tokens = findFieldInHierarchy(wc.javaClass, "mWallpaperTokens")?.get(wc) as? Iterable<*>
                         if (tokens != null) {
                             for (token in tokens) {
-                                if (token == null) continue
-                                val getSc = findMethodInHierarchy(token.javaClass, "getSurfaceControl")
-                                val sc = (getSc?.invoke(token) as? SurfaceControl)
-                                    ?: (findFieldInHierarchy(token.javaClass, "mSurfaceControl")?.get(token) as? SurfaceControl)
-                                if (sc != null && sc.isValid) {
-                                    tx.setVisibility(sc, true)
-                                    tx.setAlpha(sc, 1f)
-                                    wpCount++
-                                }
-                                val children = findFieldInHierarchy(token.javaClass, "mChildren")?.get(token) as? List<*>
-                                if (children != null) {
-                                    for (child in children) {
-                                        val cSc = (findMethodInHierarchy(child?.javaClass, "getSurfaceControl")?.invoke(child) as? SurfaceControl)
-                                            ?: (findFieldInHierarchy(child?.javaClass, "mSurfaceControl")?.get(child) as? SurfaceControl)
-                                        if (cSc != null && cSc.isValid) {
-                                            tx.setVisibility(cSc, true)
-                                            tx.setAlpha(cSc, 1f)
-                                            wpCount++
-                                        }
-                                    }
-                                }
+                                showContainerTree(token, 0, true)
                             }
                         }
                     }
@@ -402,7 +389,7 @@ internal object PredictiveBackToHomeHook {
             } catch (t: Throwable) {
                 errMsg = t.javaClass.simpleName + ":" + (t.message ?: "")
             }
-            return "home=$homeCount wp=$wpCount err=$errMsg"
+            return Pair(collected, "home=$homeCount wp=$wpCount err=$errMsg")
         }
 
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
@@ -552,6 +539,7 @@ internal object PredictiveBackToHomeHook {
 
         private var closingLeash: SurfaceControl? = null
         private var openingLeash: SurfaceControl? = null
+        private var revealSurfaces: List<SurfaceControl> = emptyList()
         private var boundsWidth = 1080f
         private var boundsHeight = 2400f
         private var prepareOpenToken: IBinder? = null
@@ -736,7 +724,8 @@ internal object PredictiveBackToHomeHook {
                             SurfaceControl.Transaction().use { tx ->
                                 tx.setAlpha(activeOpen, 1f)
                                 tx.setVisibility(activeOpen, true)
-                                val revealInfo = api.revealHomeAndWallpaper(controller, taskId, tx)
+                                val (surfaces, revealInfo) = api.collectAndRevealHomeAndWallpaper(controller, taskId, tx)
+                                revealSurfaces = surfaces
                                 tx.apply()
                                 logInfo("revealHome(task=$taskId): $revealInfo")
                             }
@@ -905,6 +894,14 @@ internal object PredictiveBackToHomeHook {
             if (logNow) transformLogged = true
             runCatching {
                 SurfaceControl.Transaction().use { tx ->
+                    val toReveal = revealSurfaces
+                    for (i in toReveal.indices) {
+                        val rSc = toReveal[i]
+                        if (rSc.isValid) {
+                            tx.setVisibility(rSc, true)
+                            tx.setAlpha(rSc, 1f)
+                        }
+                    }
                     tx.setVisibility(leash, true)
                     api.txSetWindowCropMethod?.invoke(tx, leash, boundsWidth.toInt(), boundsHeight.toInt())
                     val matrixErr = runCatching {
@@ -976,10 +973,9 @@ internal object PredictiveBackToHomeHook {
             synchronized(lock) {
                 if (finished) return
                 finished = true
-                closingLeash?.let { sc ->
-                    if (sc.isValid) {
-                        applyTransform(sc, 1f, 0f, 0f, 0f, if (triggerBack) 1f else 1f)
-                    }
+                val scToReset = closingLeash
+                if (!triggerBack && scToReset != null && scToReset.isValid) {
+                    applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                 }
                 val cb = finishedCallback
                 val token = prepareOpenToken
@@ -987,7 +983,28 @@ internal object PredictiveBackToHomeHook {
                 prepareOpenToken = null
                 closingLeash = null
                 openingLeash = null
+                revealSurfaces = emptyList()
                 notifyFinishedLocked(triggerBack, cb, token)
+                if (triggerBack && scToReset != null) {
+                    animHandler.postDelayed({
+                        if (scToReset.isValid) {
+                            runCatching {
+                                SurfaceControl.Transaction().use { tx ->
+                                    api.txSetWindowCropMethod?.invoke(tx, scToReset, boundsWidth.toInt(), boundsHeight.toInt())
+                                    if (api.txSetScaleMethod != null) {
+                                        api.txSetScaleMethod.invoke(tx, scToReset, 1f, 1f)
+                                    } else {
+                                        api.txSetMatrixMethod.invoke(tx, scToReset, 1f, 0f, 0f, 1f)
+                                    }
+                                    tx.setPosition(scToReset, 0f, 0f)
+                                    api.txSetCornerRadiusMethod?.invoke(tx, scToReset, 0f)
+                                    tx.setAlpha(scToReset, 1f)
+                                    tx.apply()
+                                }
+                            }
+                        }
+                    }, 450L)
+                }
             }
             activeSession.compareAndSet(this, null)
         }
@@ -1005,6 +1022,7 @@ internal object PredictiveBackToHomeHook {
                 prepareOpenToken = null
                 closingLeash = null
                 openingLeash = null
+                revealSurfaces = emptyList()
                 if (reason != "runner-cancelled") {
                     notifyFinishedLocked(false, cb, token)
                 }
