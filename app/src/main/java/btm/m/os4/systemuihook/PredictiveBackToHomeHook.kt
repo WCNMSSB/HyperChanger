@@ -329,6 +329,82 @@ internal object PredictiveBackToHomeHook {
             }
         }
 
+        fun revealHomeAndWallpaper(controller: Any, openTaskId: Int, tx: SurfaceControl.Transaction): String {
+            var homeCount = 0
+            var wpCount = 0
+            var errMsg: String? = null
+            try {
+                val wms = wmsField?.get(controller) ?: return "wms=null"
+                val rootField = wmsRootField ?: findFieldInHierarchy(wms.javaClass, "mRoot")
+                val root = rootField?.get(wms) ?: return "mRoot=null"
+                val anyTask1 = findMethodInHierarchy(root.javaClass, "anyTaskForId", Int::class.javaPrimitiveType!!)
+                val task = if (anyTask1 != null && openTaskId > 0) {
+                    anyTask1.invoke(root, openTaskId)
+                } else null
+
+                val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+                fun showContainerTree(node: Any?, depth: Int) {
+                    if (node == null || depth > 4 || !visited.add(node)) return
+                    val getSc = findMethodInHierarchy(node.javaClass, "getSurfaceControl")
+                    val sc = (getSc?.invoke(node) as? SurfaceControl)
+                        ?: (findFieldInHierarchy(node.javaClass, "mSurfaceControl")?.get(node) as? SurfaceControl)
+                    if (sc != null && sc.isValid) {
+                        tx.setVisibility(sc, true)
+                        tx.setAlpha(sc, 1f)
+                        homeCount++
+                    }
+                    val children = findFieldInHierarchy(node.javaClass, "mChildren")?.get(node) as? List<*>
+                    if (children != null) {
+                        for (child in children) {
+                            showContainerTree(child, depth + 1)
+                        }
+                    }
+                }
+
+                if (task != null) {
+                    showContainerTree(task, 0)
+                }
+
+                val dc = task?.let { findMethodInHierarchy(it.javaClass, "getDisplayContent")?.invoke(it) }
+                    ?: findMethodInHierarchy(root.javaClass, "getDefaultDisplay")?.invoke(root)
+                    ?: findMethodInHierarchy(wms.javaClass, "getDefaultDisplayContentLocked")?.invoke(wms)
+                if (dc != null) {
+                    val wc = findFieldInHierarchy(dc.javaClass, "mWallpaperController")?.get(dc)
+                    if (wc != null) {
+                        val tokens = findFieldInHierarchy(wc.javaClass, "mWallpaperTokens")?.get(wc) as? Iterable<*>
+                        if (tokens != null) {
+                            for (token in tokens) {
+                                if (token == null) continue
+                                val getSc = findMethodInHierarchy(token.javaClass, "getSurfaceControl")
+                                val sc = (getSc?.invoke(token) as? SurfaceControl)
+                                    ?: (findFieldInHierarchy(token.javaClass, "mSurfaceControl")?.get(token) as? SurfaceControl)
+                                if (sc != null && sc.isValid) {
+                                    tx.setVisibility(sc, true)
+                                    tx.setAlpha(sc, 1f)
+                                    wpCount++
+                                }
+                                val children = findFieldInHierarchy(token.javaClass, "mChildren")?.get(token) as? List<*>
+                                if (children != null) {
+                                    for (child in children) {
+                                        val cSc = (findMethodInHierarchy(child?.javaClass, "getSurfaceControl")?.invoke(child) as? SurfaceControl)
+                                            ?: (findFieldInHierarchy(child?.javaClass, "mSurfaceControl")?.get(child) as? SurfaceControl)
+                                        if (cSc != null && cSc.isValid) {
+                                            tx.setVisibility(cSc, true)
+                                            tx.setAlpha(cSc, 1f)
+                                            wpCount++
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                errMsg = t.javaClass.simpleName + ":" + (t.message ?: "")
+            }
+            return "home=$homeCount wp=$wpCount err=$errMsg"
+        }
+
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
             cls.getDeclaredField(fieldName).apply { isAccessible = true }.getInt(null)
         }.getOrDefault(fallback)
@@ -660,7 +736,9 @@ internal object PredictiveBackToHomeHook {
                             SurfaceControl.Transaction().use { tx ->
                                 tx.setAlpha(activeOpen, 1f)
                                 tx.setVisibility(activeOpen, true)
+                                val revealInfo = api.revealHomeAndWallpaper(controller, taskId, tx)
                                 tx.apply()
+                                logInfo("revealHome(task=$taskId): $revealInfo")
                             }
                         }.onFailure { err ->
                             logWarn("onAnimationStart opening tx failed", err)
