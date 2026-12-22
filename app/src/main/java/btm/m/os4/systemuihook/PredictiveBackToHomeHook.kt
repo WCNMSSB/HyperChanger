@@ -184,7 +184,13 @@ internal object PredictiveBackToHomeHook {
         val targetLeashField: Field = remoteTargetClass.getField("leash")
         val targetTaskIdField: Field? = runCatching { remoteTargetClass.getField("taskId") }.getOrNull()
         val wmsRootField: Field? = runCatching {
-            wmsField?.type?.getField("mRoot")
+            var cls: Class<*>? = wmsField?.type
+            var found: Field? = null
+            while (cls != null && found == null) {
+                found = runCatching { cls.getDeclaredField("mRoot").apply { isAccessible = true } }.getOrNull()
+                cls = cls.superclass
+            }
+            found
         }.getOrNull()
         val targetScreenBoundsField: Field? = runCatching { remoteTargetClass.getField("screenSpaceBounds") }.getOrNull()
         val targetLocalBoundsField: Field? = runCatching { remoteTargetClass.getField("localBounds") }.getOrNull()
@@ -259,19 +265,69 @@ internal object PredictiveBackToHomeHook {
             )
         }.getOrNull()
 
-        fun findTaskSurfaceControl(controller: Any, taskId: Int): SurfaceControl? = runCatching {
-            if (taskId <= 0) return@runCatching null
-            val wms = wmsField?.get(controller) ?: return@runCatching null
-            val root = wmsRootField?.get(wms) ?: wms.javaClass.getField("mRoot").get(wms) ?: return@runCatching null
-            val anyTask = root.javaClass.methods.firstOrNull {
-                it.name == "anyTaskForId" && it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
-            } ?: return@runCatching null
-            val task = anyTask.invoke(root, taskId) ?: return@runCatching null
-            val getSc = task.javaClass.methods.firstOrNull {
-                it.name == "getSurfaceControl" && it.parameterCount == 0
+        private fun findFieldInHierarchy(cls: Class<*>?, fieldName: String): Field? {
+            var cur: Class<*>? = cls
+            while (cur != null) {
+                val f = runCatching { cur.getDeclaredField(fieldName).apply { isAccessible = true } }.getOrNull()
+                if (f != null) return f
+                cur = cur.superclass
             }
-            (getSc?.invoke(task) as? SurfaceControl)?.takeIf { it.isValid }
-        }.getOrNull()
+            return null
+        }
+
+        private fun findMethodInHierarchy(cls: Class<*>?, methodName: String, vararg params: Class<*>): Method? {
+            var cur: Class<*>? = cls
+            while (cur != null) {
+                val m = runCatching { cur.getDeclaredMethod(methodName, *params).apply { isAccessible = true } }.getOrNull()
+                if (m != null) return m
+                cur = cur.superclass
+            }
+            return null
+        }
+
+        fun findTaskSurfaceControl(controller: Any, taskId: Int): SurfaceControl? {
+            if (taskId <= 0) return null
+            return try {
+                val wms = wmsField?.get(controller)
+                if (wms == null) {
+                    logWarn("findTaskSc($taskId): wms=null")
+                    return null
+                }
+                val rootField = wmsRootField ?: findFieldInHierarchy(wms.javaClass, "mRoot")
+                val root = rootField?.get(wms)
+                if (root == null) {
+                    logWarn("findTaskSc($taskId): mRoot=null (field=${rootField != null} wmsClass=${wms.javaClass.name})")
+                    return null
+                }
+                val anyTask1 = findMethodInHierarchy(root.javaClass, "anyTaskForId", Int::class.javaPrimitiveType!!)
+                val task = if (anyTask1 != null) {
+                    anyTask1.invoke(root, taskId)
+                } else {
+                    val anyTask2 = findMethodInHierarchy(
+                        root.javaClass,
+                        "anyTaskForId",
+                        Int::class.javaPrimitiveType!!,
+                        Int::class.javaPrimitiveType!!
+                    )
+                    anyTask2?.invoke(root, taskId, 0)
+                }
+                if (task == null) {
+                    logWarn("findTaskSc($taskId): task=null (root=${root.javaClass.name})")
+                    return null
+                }
+                val getSc = findMethodInHierarchy(task.javaClass, "getSurfaceControl")
+                val sc = (getSc?.invoke(task) as? SurfaceControl)
+                    ?: (findFieldInHierarchy(task.javaClass, "mSurfaceControl")?.get(task) as? SurfaceControl)
+                if (sc == null || !sc.isValid) {
+                    logWarn("findTaskSc($taskId): sc=$sc valid=${sc?.isValid} (task=${task.javaClass.name})")
+                    return null
+                }
+                sc
+            } catch (t: Throwable) {
+                logWarn("findTaskSc($taskId) error", t)
+                null
+            }
+        }
 
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
             cls.getDeclaredField(fieldName).apply { isAccessible = true }.getInt(null)
