@@ -1041,11 +1041,6 @@ bool apply_predback_handoff_start(void *raw_params, const PredBackHandoff &h, Pa
 void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_params) {
     const uint64_t calls = g_start_calls.fetch_add(1, std::memory_order_relaxed) + 1;
     const LaunchCurveConfig cfg = read_curve_config();
-    if (calls <= 3) {
-        char hb[160] = {};
-        std::snprintf(hb, sizeof(hb), "sf_start calls=%llu cfg=%d\n", static_cast<unsigned long long>(calls), cfg.enabled ? 1 : 0);
-        write_predback_status(hb);
-    }
     if (sp_sc == nullptr || sp_params == nullptr) {
         return g_orig_start_sf(tx, sp_sc, sp_params);
     }
@@ -1313,7 +1308,6 @@ bool try_hook_libgui(HookFn hook_func) {
     __android_log_print(ANDROID_LOG_INFO, kTag,
         "Hooked libgui.so SFAnimation + 3D setSurfaceRotation via ELF phdr (start=%p rot3d=%p)",
         sym_start, reinterpret_cast<void *>(g_tx_set_surface_rotation));
-    write_predback_status("hooked=1\n");
     return true;
 }
 
