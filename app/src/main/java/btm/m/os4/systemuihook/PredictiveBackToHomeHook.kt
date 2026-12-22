@@ -216,11 +216,36 @@ internal object PredictiveBackToHomeHook {
             Float::class.javaPrimitiveType,
             Float::class.javaPrimitiveType,
         )
-        val txSetCornerRadiusMethod: Method = SurfaceControl.Transaction::class.java.getMethod(
-            "setCornerRadius",
-            SurfaceControl::class.java,
-            Float::class.javaPrimitiveType,
-        )
+        val txSetCornerRadiusMethod: Method? = runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setCornerRadius",
+                SurfaceControl::class.java,
+                Float::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+        val txSetWindowCropMethod: Method? = runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setWindowCrop",
+                SurfaceControl::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+        val txSetLayerMethod: Method? = runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setLayer",
+                SurfaceControl::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+        val txSetScaleMethod: Method? = runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setScale",
+                SurfaceControl::class.java,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+            )
+        }.getOrNull()
 
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
             cls.getDeclaredField(fieldName).apply { isAccessible = true }.getInt(null)
@@ -377,7 +402,7 @@ internal object PredictiveBackToHomeHook {
         private var startY = 0f
         private var startRecorded = false
         private var progressLogged = false
-        private var transformErrorLogged = false
+        private var transformLogged = false
         private var lastProgress = 0f
         private var lastTouchY = 0f
         private var lastSwipeEdge = 0
@@ -522,15 +547,9 @@ internal object PredictiveBackToHomeHook {
                     if (target == null) return@forEach
                     val mode = runCatching { api.targetModeField.getInt(target) }.getOrDefault(-1)
                     val leash = runCatching { api.targetLeashField.get(target) as? SurfaceControl }.getOrNull()
+                    logInfo("target: mode=$mode valid=${leash?.isValid == true} leash=$leash")
                     if (mode == MODE_CLOSING && leash != null && leash.isValid) {
                         closingLeash = leash
-                        runCatching {
-                            SurfaceControl.Transaction().use { tx ->
-                                tx.setAlpha(leash, 1f)
-                                tx.setVisibility(leash, true)
-                                tx.apply()
-                            }
-                        }
                         val rect = runCatching {
                             (api.targetScreenBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
                                 ?: (api.targetLocalBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
@@ -539,14 +558,28 @@ internal object PredictiveBackToHomeHook {
                             boundsWidth = max(1f, rect.width().toFloat())
                             boundsHeight = max(1f, rect.height().toFloat())
                         }
+                        runCatching {
+                            SurfaceControl.Transaction().use { tx ->
+                                tx.setVisibility(leash, true)
+                                tx.setAlpha(leash, 1f)
+                                api.txSetLayerMethod?.invoke(tx, leash, 100)
+                                api.txSetWindowCropMethod?.invoke(tx, leash, boundsWidth.toInt(), boundsHeight.toInt())
+                                tx.apply()
+                            }
+                        }.onFailure { err ->
+                            logWarn("onAnimationStart closing tx failed", err)
+                        }
                     } else if (mode == MODE_OPENING && leash != null && leash.isValid) {
                         openingLeash = leash
                         runCatching {
                             SurfaceControl.Transaction().use { tx ->
                                 tx.setAlpha(leash, 1f)
                                 tx.setVisibility(leash, true)
+                                api.txSetLayerMethod?.invoke(tx, leash, 0)
                                 tx.apply()
                             }
+                        }.onFailure { err ->
+                            logWarn("onAnimationStart opening tx failed", err)
                         }
                     }
                 }
@@ -691,19 +724,32 @@ internal object PredictiveBackToHomeHook {
             alpha: Float,
         ) {
             if (!leash.isValid) return
+            val logNow = !transformLogged
+            if (logNow) transformLogged = true
             runCatching {
                 SurfaceControl.Transaction().use { tx ->
-                    api.txSetMatrixMethod.invoke(tx, leash, scale, 0f, 0f, scale)
+                    tx.setVisibility(leash, true)
+                    api.txSetLayerMethod?.invoke(tx, leash, 100)
+                    api.txSetWindowCropMethod?.invoke(tx, leash, boundsWidth.toInt(), boundsHeight.toInt())
+                    val matrixErr = runCatching {
+                        if (api.txSetScaleMethod != null) {
+                            api.txSetScaleMethod.invoke(tx, leash, scale, scale)
+                        } else {
+                            api.txSetMatrixMethod.invoke(tx, leash, scale, 0f, 0f, scale)
+                        }
+                    }.exceptionOrNull()
                     tx.setPosition(leash, posX, posY)
-                    api.txSetCornerRadiusMethod.invoke(tx, leash, corner)
+                    val cornerErr = runCatching {
+                        api.txSetCornerRadiusMethod?.invoke(tx, leash, corner)
+                    }.exceptionOrNull()
                     tx.setAlpha(leash, alpha.coerceIn(0f, 1f))
                     tx.apply()
+                    if (logNow) {
+                        logInfo("applyTransform ok: s=$scale x=${posX.toInt()} y=${posY.toInt()} c=${corner.toInt()} a=$alpha mErr=${matrixErr?.javaClass?.simpleName} cErr=${cornerErr?.javaClass?.simpleName}")
+                    }
                 }
             }.onFailure { err ->
-                if (!transformErrorLogged) {
-                    transformErrorLogged = true
-                    logWarn("applyTransform failed: scale=$scale pos=($posX,$posY) corner=$corner alpha=$alpha", err)
-                }
+                logWarn("applyTransform failed", err)
             }
         }
 
