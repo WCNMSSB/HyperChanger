@@ -459,7 +459,9 @@ internal object PredictiveBackToHomeHook {
                                 val behindField = findFieldInHierarchy(targetAr.javaClass, "mLaunchTaskBehind")
                                 if (behindField != null) {
                                     prevBehind = runCatching { behindField.getBoolean(targetAr) }.getOrDefault(false)
-                                    runCatching { behindField.setBoolean(targetAr, true) }
+                                    if (!prevBehind) {
+                                        runCatching { behindField.setBoolean(targetAr, true) }
+                                    }
                                 }
                                 clientVisOk = runCatching {
                                     val m = findMethodInHierarchy(targetAr.javaClass, "setClientVisible", Boolean::class.javaPrimitiveType!!)
@@ -486,33 +488,36 @@ internal object PredictiveBackToHomeHook {
                                         } else false
                                     }
                                 }.getOrDefault(false)
-                                ensureOk = runCatching {
-                                    val m = t.javaClass.methods.firstOrNull { it.name == "ensureActivitiesVisible" }
-                                        ?: findMethodInHierarchy(
-                                            t.javaClass,
-                                            "ensureActivitiesVisible",
-                                            Any::class.java,
-                                            Int::class.javaPrimitiveType!!,
-                                            Boolean::class.javaPrimitiveType!!
-                                        )
-                                    if (m != null) {
+                                fun findAnyDeclaredMethod(cls: Class<*>?, name: String): Method? {
+                                    var cur = cls
+                                    while (cur != null) {
+                                        val m = cur.declaredMethods.firstOrNull { it.name == name }
+                                        if (m != null) {
+                                            m.isAccessible = true
+                                            return m
+                                        }
+                                        cur = cur.superclass
+                                    }
+                                    return null
+                                }
+                                fun tryEnsureOn(target: Any?): Boolean {
+                                    if (target == null) return false
+                                    val m = findAnyDeclaredMethod(target.javaClass, "ensureActivitiesVisible") ?: return false
+                                    return runCatching {
                                         when (m.parameterCount) {
-                                            3 -> {
-                                                m.invoke(t, null, 0, false)
-                                                true
-                                            }
-                                            2 -> {
-                                                m.invoke(t, null, false)
-                                                true
-                                            }
-                                            1 -> {
-                                                m.invoke(t, null)
-                                                true
-                                            }
+                                            0 -> { m.invoke(target); true }
+                                            1 -> { m.invoke(target, null); true }
+                                            2 -> { m.invoke(target, null, false); true }
+                                            3 -> { m.invoke(target, null, 0, false); true }
                                             else -> false
                                         }
-                                    } else false
-                                }.getOrDefault(false)
+                                    }.getOrDefault(false)
+                                }
+                                ensureOk = tryEnsureOn(t) || tryEnsureOn(root) ||
+                                    tryEnsureOn(findMethodInHierarchy(t.javaClass, "getDisplayContent")?.invoke(t))
+                                runCatching {
+                                    findMethodInHierarchy(wms.javaClass, "requestTraversal")?.invoke(wms)
+                                }
                             }
                         }
                     }
@@ -539,11 +544,13 @@ internal object PredictiveBackToHomeHook {
                 val wms = wmsField?.get(controller) ?: return@runCatching
                 val globalLock = findFieldInHierarchy(wms.javaClass, "mGlobalLock")?.get(wms)
                 val doRestore = {
-                    runCatching {
-                        findFieldInHierarchy(targetAr.javaClass, "mLaunchTaskBehind")
-                            ?.setBoolean(targetAr, state.prevLaunchBehind)
+                    if (!state.prevLaunchBehind) {
+                        runCatching {
+                            findFieldInHierarchy(targetAr.javaClass, "mLaunchTaskBehind")
+                                ?.setBoolean(targetAr, false)
+                        }
                     }
-                    if (!triggerBack) {
+                    if (!triggerBack && !state.prevLaunchBehind) {
                         runCatching {
                             val m1 = findMethodInHierarchy(targetAr.javaClass, "setVisibility", Boolean::class.javaPrimitiveType!!)
                             if (m1 != null) {
