@@ -264,6 +264,13 @@ internal object PredictiveBackToHomeHook {
                 Int::class.javaPrimitiveType,
             )
         }.getOrNull()
+        val txSetBackgroundBlurRadiusMethod: Method? = runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setBackgroundBlurRadius",
+                SurfaceControl::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
 
         private fun findFieldInHierarchy(cls: Class<*>?, fieldName: String): Field? {
             var cur: Class<*>? = cls
@@ -871,7 +878,12 @@ internal object PredictiveBackToHomeHook {
             }
             if (s >= 0.995f) return
             val nowMs = SystemClock.uptimeMillis()
-            val payload = "$nowMs $s $px $py $cornerPx $bw $bh\n"
+            val payload = "$nowMs $s $px $py $cornerPx $bw $bh"
+            val propErr = runCatching {
+                val sp = Class.forName("android.os.SystemProperties")
+                sp.getMethod("set", String::class.java, String::class.java)
+                    .invoke(null, "debug.hc.pb", payload)
+            }.exceptionOrNull()
             val paths = arrayOf(
                 "/data/system/hc_predback_handoff",
                 "/data/user/0/com.miui.home/files/hc_predback_handoff",
@@ -880,13 +892,13 @@ internal object PredictiveBackToHomeHook {
             for (p in paths) {
                 runCatching {
                     val f = java.io.File(p)
-                    f.writeText(payload)
+                    f.writeText("$payload\n")
                     f.setReadable(true, false)
                     f.setWritable(true, true)
                     wrote += if (wrote.isEmpty()) p else ",$p"
                 }
             }
-            logInfo("handoff wrote=[$wrote] ms=$nowMs s=$s x=${px.toInt()} y=${py.toInt()} c=${cornerPx.toInt()}")
+            logInfo("handoff prop=${if (propErr == null) "ok" else propErr.javaClass.simpleName} wrote=[$wrote] ms=$nowMs s=$s x=${px.toInt()} y=${py.toInt()} c=${cornerPx.toInt()}")
         }
 
         private fun onBackInvoked() {
@@ -937,11 +949,13 @@ internal object PredictiveBackToHomeHook {
                 SurfaceControl.Transaction().use { tx ->
                     val oSc = openingLeash
                     val wps = wpSurfaces
+                    val blurPx = ((1f - scale) / 0.14f).coerceIn(0f, 1f).let { (it * 55f).toInt() }
                     for (i in wps.indices) {
                         val wSc = wps[i]
                         if (wSc.isValid) {
                             tx.setVisibility(wSc, true)
                             tx.setAlpha(wSc, 1f)
+                            runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, blurPx) }
                         }
                     }
                     val homes = homeSurfaces
@@ -1058,6 +1072,11 @@ internal object PredictiveBackToHomeHook {
                                 api.txSetMatrixMethod.invoke(tx, oToReset, 1f, 0f, 0f, 1f)
                             }
                             tx.setPosition(oToReset, 0f, 0f)
+                            for (wSc in wpSurfaces) {
+                                if (wSc.isValid) {
+                                    runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, 0) }
+                                }
+                            }
                             tx.apply()
                         }
                     }
@@ -1097,6 +1116,11 @@ internal object PredictiveBackToHomeHook {
                                 api.txSetMatrixMethod.invoke(tx, oToReset, 1f, 0f, 0f, 1f)
                             }
                             tx.setPosition(oToReset, 0f, 0f)
+                            for (wSc in wpSurfaces) {
+                                if (wSc.isValid) {
+                                    runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, 0) }
+                                }
+                            }
                             tx.apply()
                         }
                     }

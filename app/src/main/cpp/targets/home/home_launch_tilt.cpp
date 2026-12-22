@@ -6,6 +6,7 @@
 #include <elf.h>
 #include <link.h>
 #include <pthread.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -892,16 +893,53 @@ PredBackHandoff g_active_handoff{};
 int64_t g_active_handoff_first_use_ms = 0;
 int64_t g_last_handoff_log_ms = 0;
 
+void write_predback_status(const char *msg) {
+    FILE *fp = std::fopen("/data/user/0/com.miui.home/files/hc_predback_status", "w");
+    if (fp != nullptr) {
+        std::fputs(msg, fp);
+        std::fclose(fp);
+    }
+}
+
+bool parse_handoff_payload(const char *buf, int64_t now_ms, PredBackHandoff &best) {
+    long long ts = 0;
+    float s = 1.0f, px = 0.0f, py = 0.0f, c = 0.0f, bw = 0.0f, bh = 0.0f;
+    if (std::sscanf(buf, "%lld %f %f %f %f %f %f", &ts, &s, &px, &py, &c, &bw, &bh) == 7) {
+        const int64_t age = now_ms - static_cast<int64_t>(ts);
+        if (age >= -500 && age <= 2500 && s >= 0.35f && s < 0.995f && bw >= 200.0f && bh >= 200.0f) {
+            if (!best.valid || static_cast<int64_t>(ts) > best.ts_ms) {
+                best.valid = true;
+                best.ts_ms = static_cast<int64_t>(ts);
+                best.scale = s;
+                best.pos_x = px;
+                best.pos_y = py;
+                best.corner_px = std::clamp(c, 0.0f, 260.0f);
+                best.bounds_w = bw;
+                best.bounds_h = bh;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool read_predback_handoff(int64_t now_ms, PredBackHandoff &out) {
-    // Allow sibling app + icon layers within 280ms to share the same handoff.
+    // Allow sibling app + icon layers within 320ms to share the same handoff.
     {
         std::lock_guard<std::mutex> lock(g_handoff_mutex);
         if (g_active_handoff.valid &&
             now_ms >= g_active_handoff_first_use_ms &&
-            (now_ms - g_active_handoff_first_use_ms) <= 280) {
+            (now_ms - g_active_handoff_first_use_ms) <= 320) {
             out = g_active_handoff;
             return true;
         }
+    }
+
+    PredBackHandoff best{};
+    char prop_buf[PROP_VALUE_MAX] = {};
+    const int prop_len = __system_property_get("debug.hc.pb", prop_buf);
+    if (prop_len > 0) {
+        parse_handoff_payload(prop_buf, now_ms, best);
     }
 
     const char *kHandoffPaths[] = {
@@ -909,32 +947,28 @@ bool read_predback_handoff(int64_t now_ms, PredBackHandoff &out) {
         "/data/user/0/com.miui.home/files/hc_predback_handoff",
     };
 
-    PredBackHandoff best{};
     for (const char *path : kHandoffPaths) {
         FILE *fp = std::fopen(path, "r");
         if (fp == nullptr) continue;
         char buf[192] = {};
         const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
         std::fclose(fp);
-        if (n == 0) continue;
-
-        long long ts = 0;
-        float s = 1.0f, px = 0.0f, py = 0.0f, c = 0.0f, bw = 0.0f, bh = 0.0f;
-        if (std::sscanf(buf, "%lld %f %f %f %f %f %f", &ts, &s, &px, &py, &c, &bw, &bh) == 7) {
-            const int64_t age = now_ms - static_cast<int64_t>(ts);
-            if (age >= -200 && age <= 1200 && s >= 0.45f && s < 0.995f && bw >= 200.0f && bh >= 200.0f) {
-                if (!best.valid || static_cast<int64_t>(ts) > best.ts_ms) {
-                    best.valid = true;
-                    best.ts_ms = static_cast<int64_t>(ts);
-                    best.scale = s;
-                    best.pos_x = px;
-                    best.pos_y = py;
-                    best.corner_px = std::clamp(c, 0.0f, 260.0f);
-                    best.bounds_w = bw;
-                    best.bounds_h = bh;
-                }
-            }
+        if (n > 0) {
+            parse_handoff_payload(buf, now_ms, best);
         }
+    }
+
+    {
+        char status[256] = {};
+        std::snprintf(
+            status,
+            sizeof(status),
+            "now=%lld valid=%d age=%lld prop=\"%s\"\n",
+            static_cast<long long>(now_ms),
+            best.valid ? 1 : 0,
+            best.valid ? static_cast<long long>(now_ms - best.ts_ms) : -1LL,
+            prop_buf);
+        write_predback_status(status);
     }
 
     if (!best.valid) return false;
