@@ -329,27 +329,33 @@ internal object PredictiveBackToHomeHook {
             }
         }
 
+        data class RevealTargets(
+            val home: List<SurfaceControl>,
+            val wallpaper: List<SurfaceControl>,
+            val info: String,
+        )
+
         fun collectAndRevealHomeAndWallpaper(
             controller: Any,
             openTaskId: Int,
             tx: SurfaceControl.Transaction,
-        ): Pair<List<SurfaceControl>, String> {
-            val collected = ArrayList<SurfaceControl>()
+        ): RevealTargets {
+            val homeList = ArrayList<SurfaceControl>()
+            val wpList = ArrayList<SurfaceControl>()
             val seenSc = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<SurfaceControl, Boolean>())
-            var homeCount = 0
-            var wpCount = 0
+            var skippedLock = 0
             var errMsg: String? = null
             try {
-                val wms = wmsField?.get(controller) ?: return Pair(collected, "wms=null")
+                val wms = wmsField?.get(controller) ?: return RevealTargets(homeList, wpList, "wms=null")
                 val rootField = wmsRootField ?: findFieldInHierarchy(wms.javaClass, "mRoot")
-                val root = rootField?.get(wms) ?: return Pair(collected, "mRoot=null")
+                val root = rootField?.get(wms) ?: return RevealTargets(homeList, wpList, "mRoot=null")
                 val anyTask1 = findMethodInHierarchy(root.javaClass, "anyTaskForId", Int::class.javaPrimitiveType!!)
                 val task = if (anyTask1 != null && openTaskId > 0) {
                     anyTask1.invoke(root, openTaskId)
                 } else null
 
                 val visited = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
-                fun showContainerTree(node: Any?, depth: Int, isWp: Boolean) {
+                fun showContainerTree(node: Any?, depth: Int, targetList: MutableList<SurfaceControl>) {
                     if (node == null || depth > 5 || !visited.add(node)) return
                     val getSc = findMethodInHierarchy(node.javaClass, "getSurfaceControl")
                     val sc = (getSc?.invoke(node) as? SurfaceControl)
@@ -357,19 +363,18 @@ internal object PredictiveBackToHomeHook {
                     if (sc != null && sc.isValid && seenSc.add(sc)) {
                         tx.setVisibility(sc, true)
                         tx.setAlpha(sc, 1f)
-                        collected.add(sc)
-                        if (isWp) wpCount++ else homeCount++
+                        targetList.add(sc)
                     }
                     val children = findFieldInHierarchy(node.javaClass, "mChildren")?.get(node) as? List<*>
                     if (children != null) {
                         for (child in children) {
-                            showContainerTree(child, depth + 1, isWp)
+                            showContainerTree(child, depth + 1, targetList)
                         }
                     }
                 }
 
                 if (task != null) {
-                    showContainerTree(task, 0, false)
+                    showContainerTree(task, 0, homeList)
                 }
 
                 val dc = task?.let { findMethodInHierarchy(it.javaClass, "getDisplayContent")?.invoke(it) }
@@ -381,7 +386,15 @@ internal object PredictiveBackToHomeHook {
                         val tokens = findFieldInHierarchy(wc.javaClass, "mWallpaperTokens")?.get(wc) as? Iterable<*>
                         if (tokens != null) {
                             for (token in tokens) {
-                                showContainerTree(token, 0, true)
+                                if (token == null) continue
+                                val tokenText = token.toString().lowercase()
+                                val childrenPreview = (findFieldInHierarchy(token.javaClass, "mChildren")?.get(token) as? List<*>)
+                                    ?.joinToString(" ") { it?.toString()?.lowercase() ?: "" } ?: ""
+                                if (tokenText.contains("lock") || childrenPreview.contains("wrapper-lock") || childrenPreview.contains("-lock")) {
+                                    skippedLock++
+                                    continue
+                                }
+                                showContainerTree(token, 0, wpList)
                             }
                         }
                     }
@@ -389,7 +402,7 @@ internal object PredictiveBackToHomeHook {
             } catch (t: Throwable) {
                 errMsg = t.javaClass.simpleName + ":" + (t.message ?: "")
             }
-            return Pair(collected, "home=$homeCount wp=$wpCount err=$errMsg")
+            return RevealTargets(homeList, wpList, "home=${homeList.size} wp=${wpList.size} skippedLock=$skippedLock err=$errMsg")
         }
 
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
@@ -539,7 +552,9 @@ internal object PredictiveBackToHomeHook {
 
         private var closingLeash: SurfaceControl? = null
         private var openingLeash: SurfaceControl? = null
-        private var revealSurfaces: List<SurfaceControl> = emptyList()
+        private var homeSurfaces: List<SurfaceControl> = emptyList()
+        private var wpSurfaces: List<SurfaceControl> = emptyList()
+        private var lastHomeScale = 1f
         private var boundsWidth = 1080f
         private var boundsHeight = 2400f
         private var prepareOpenToken: IBinder? = null
@@ -724,10 +739,16 @@ internal object PredictiveBackToHomeHook {
                             SurfaceControl.Transaction().use { tx ->
                                 tx.setAlpha(activeOpen, 1f)
                                 tx.setVisibility(activeOpen, true)
-                                val (surfaces, revealInfo) = api.collectAndRevealHomeAndWallpaper(controller, taskId, tx)
-                                revealSurfaces = surfaces
+                                val revealed = api.collectAndRevealHomeAndWallpaper(controller, taskId, tx)
+                                homeSurfaces = revealed.home
+                                wpSurfaces = revealed.wallpaper
+                                for (wSc in revealed.wallpaper) {
+                                    if (wSc.isValid && activeOpen.isValid) {
+                                        api.txSetRelativeLayerMethod?.invoke(tx, activeOpen, wSc, 1)
+                                    }
+                                }
                                 tx.apply()
-                                logInfo("revealHome(task=$taskId): $revealInfo")
+                                logInfo("revealHome(task=$taskId): ${revealed.info}")
                             }
                         }.onFailure { err ->
                             logWarn("onAnimationStart opening tx failed", err)
@@ -863,22 +884,24 @@ internal object PredictiveBackToHomeHook {
             val leash = closingLeash ?: return
             if (!leash.isValid) return
             val p = 1f - (1f - rawProgress) * (1f - rawProgress) // Decelerate curve
-            val scale = 1f - 0.14f * p
+            val scale = 1f - 0.16f * p
             val dir = if (swipeEdge == 0) 1f else -1f
             val baseX = (boundsWidth - boundsWidth * scale) * 0.5f
             val baseY = (boundsHeight - boundsHeight * scale) * 0.5f
-            val shiftX = dir * boundsWidth * 0.045f * p
-            val shiftY = ((touchY - startY) * 0.12f).coerceIn(-boundsHeight * 0.04f, boundsHeight * 0.04f)
+            val shiftX = dir * boundsWidth * 0.035f * p
+            val shiftY = ((touchY - startY) * 0.14f).coerceIn(-boundsHeight * 0.045f, boundsHeight * 0.045f)
             val posX = baseX + shiftX
             val posY = baseY + shiftY
-            val corner = (96f * p) / scale.coerceAtLeast(0.1f)
+            val corner = (112f * p) / scale.coerceAtLeast(0.1f)
+            val homeScale = 1.06f - 0.06f * p
 
             lastScale = scale
             lastPosX = posX
             lastPosY = posY
             lastCorner = corner
+            lastHomeScale = homeScale
 
-            applyTransform(leash, scale, posX, posY, corner, 1f)
+            applyTransform(leash, scale, posX, posY, corner, 1f, homeScale)
         }
 
         private fun applyTransform(
@@ -888,19 +911,50 @@ internal object PredictiveBackToHomeHook {
             posY: Float,
             corner: Float,
             alpha: Float,
+            homeScale: Float = 1f,
         ) {
             if (!leash.isValid) return
             val logNow = !transformLogged
             if (logNow) transformLogged = true
             runCatching {
                 SurfaceControl.Transaction().use { tx ->
-                    val toReveal = revealSurfaces
-                    for (i in toReveal.indices) {
-                        val rSc = toReveal[i]
-                        if (rSc.isValid) {
-                            tx.setVisibility(rSc, true)
-                            tx.setAlpha(rSc, 1f)
+                    val oSc = openingLeash
+                    val wps = wpSurfaces
+                    for (i in wps.indices) {
+                        val wSc = wps[i]
+                        if (wSc.isValid) {
+                            tx.setVisibility(wSc, true)
+                            tx.setAlpha(wSc, 1f)
                         }
+                    }
+                    val homes = homeSurfaces
+                    for (i in homes.indices) {
+                        val hSc = homes[i]
+                        if (hSc.isValid) {
+                            tx.setVisibility(hSc, true)
+                            tx.setAlpha(hSc, 1f)
+                        }
+                    }
+                    if (oSc != null && oSc.isValid) {
+                        tx.setVisibility(oSc, true)
+                        tx.setAlpha(oSc, 1f)
+                        val hx = (boundsWidth - boundsWidth * homeScale) * 0.5f
+                        val hy = (boundsHeight - boundsHeight * homeScale) * 0.5f
+                        runCatching {
+                            if (api.txSetScaleMethod != null) {
+                                api.txSetScaleMethod.invoke(tx, oSc, homeScale, homeScale)
+                            } else {
+                                api.txSetMatrixMethod.invoke(tx, oSc, homeScale, 0f, 0f, homeScale)
+                            }
+                            tx.setPosition(oSc, hx, hy)
+                        }
+                        if (wps.isNotEmpty() && api.txSetRelativeLayerMethod != null) {
+                            val firstWp = wps[0]
+                            if (firstWp.isValid) {
+                                runCatching { api.txSetRelativeLayerMethod.invoke(tx, oSc, firstWp, 1) }
+                            }
+                        }
+                        runCatching { api.txSetRelativeLayerMethod?.invoke(tx, leash, oSc, 1) }
                     }
                     tx.setVisibility(leash, true)
                     api.txSetWindowCropMethod?.invoke(tx, leash, boundsWidth.toInt(), boundsHeight.toInt())
@@ -956,7 +1010,8 @@ internal object PredictiveBackToHomeHook {
                         val y = fromY + (toY - fromY) * eased
                         val c = fromCorner + (toCorner - fromCorner) * eased
                         val a = fromAlpha + (toAlpha - fromAlpha) * eased
-                        applyTransform(leash, s, x, y, c, a)
+                        val hs = if (triggerBack) (lastHomeScale + (1f - lastHomeScale) * eased) else (lastHomeScale + (1.06f - lastHomeScale) * eased)
+                        applyTransform(leash, s, x, y, c, a, hs)
                     }
                     if (t < 1f) {
                         animHandler.postDelayed(this, 8L)
@@ -981,9 +1036,25 @@ internal object PredictiveBackToHomeHook {
                 val token = prepareOpenToken
                 finishedCallback = null
                 prepareOpenToken = null
+                val oToReset = openingLeash
+                if (oToReset != null && oToReset.isValid) {
+                    runCatching {
+                        SurfaceControl.Transaction().use { tx ->
+                            if (api.txSetScaleMethod != null) {
+                                api.txSetScaleMethod.invoke(tx, oToReset, 1f, 1f)
+                            } else {
+                                api.txSetMatrixMethod.invoke(tx, oToReset, 1f, 0f, 0f, 1f)
+                            }
+                            tx.setPosition(oToReset, 0f, 0f)
+                            tx.apply()
+                        }
+                    }
+                }
                 closingLeash = null
                 openingLeash = null
-                revealSurfaces = emptyList()
+                homeSurfaces = emptyList()
+                wpSurfaces = emptyList()
+                lastHomeScale = 1f
                 notifyFinishedLocked(triggerBack, cb, token)
                 if (triggerBack && scToReset != null) {
                     animHandler.postDelayed({
@@ -1020,9 +1091,25 @@ internal object PredictiveBackToHomeHook {
                 val token = prepareOpenToken
                 finishedCallback = null
                 prepareOpenToken = null
+                val oToReset = openingLeash
+                if (oToReset != null && oToReset.isValid) {
+                    runCatching {
+                        SurfaceControl.Transaction().use { tx ->
+                            if (api.txSetScaleMethod != null) {
+                                api.txSetScaleMethod.invoke(tx, oToReset, 1f, 1f)
+                            } else {
+                                api.txSetMatrixMethod.invoke(tx, oToReset, 1f, 0f, 0f, 1f)
+                            }
+                            tx.setPosition(oToReset, 0f, 0f)
+                            tx.apply()
+                        }
+                    }
+                }
                 closingLeash = null
                 openingLeash = null
-                revealSurfaces = emptyList()
+                homeSurfaces = emptyList()
+                wpSurfaces = emptyList()
+                lastHomeScale = 1f
                 if (reason != "runner-cancelled") {
                     notifyFinishedLocked(false, cb, token)
                 }
