@@ -427,6 +427,146 @@ internal object PredictiveBackToHomeHook {
             return RevealTargets(homeList, wpList, "home=${homeList.size} wp=${wpList.size} skippedLock=$skippedLock err=$errMsg")
         }
 
+        data class HomeWakeState(
+            val activityRecord: Any? = null,
+            val task: Any? = null,
+            val prevLaunchBehind: Boolean = false,
+            val info: String = "none",
+        )
+
+        fun wakeHomeActivityForBack(controller: Any, openTaskId: Int): HomeWakeState {
+            var ar: Any? = null
+            var task: Any? = null
+            var prevBehind = false
+            var visOk = false
+            var clientVisOk = false
+            var ensureOk = false
+            var errMsg: String? = null
+            try {
+                val wms = wmsField?.get(controller) ?: return HomeWakeState(info = "wms=null")
+                val globalLock = findFieldInHierarchy(wms.javaClass, "mGlobalLock")?.get(wms)
+                val doWake = {
+                    val root = (wmsRootField ?: findFieldInHierarchy(wms.javaClass, "mRoot"))?.get(wms)
+                    if (root != null && openTaskId > 0) {
+                        val anyTask1 = findMethodInHierarchy(root.javaClass, "anyTaskForId", Int::class.javaPrimitiveType!!)
+                        task = anyTask1?.invoke(root, openTaskId)
+                        val t = task
+                        if (t != null) {
+                            ar = findMethodInHierarchy(t.javaClass, "topRunningActivity")?.invoke(t)
+                                ?: findMethodInHierarchy(t.javaClass, "getTopMostActivity")?.invoke(t)
+                            val targetAr = ar
+                            if (targetAr != null) {
+                                val behindField = findFieldInHierarchy(targetAr.javaClass, "mLaunchTaskBehind")
+                                if (behindField != null) {
+                                    prevBehind = runCatching { behindField.getBoolean(targetAr) }.getOrDefault(false)
+                                    runCatching { behindField.setBoolean(targetAr, true) }
+                                }
+                                clientVisOk = runCatching {
+                                    val m = findMethodInHierarchy(targetAr.javaClass, "setClientVisible", Boolean::class.javaPrimitiveType!!)
+                                    if (m != null) {
+                                        m.invoke(targetAr, true)
+                                        true
+                                    } else false
+                                }.getOrDefault(false)
+                                visOk = runCatching {
+                                    val m1 = findMethodInHierarchy(targetAr.javaClass, "setVisibility", Boolean::class.javaPrimitiveType!!)
+                                    if (m1 != null) {
+                                        m1.invoke(targetAr, true)
+                                        true
+                                    } else {
+                                        val m2 = findMethodInHierarchy(
+                                            targetAr.javaClass,
+                                            "setVisibility",
+                                            Boolean::class.javaPrimitiveType!!,
+                                            Boolean::class.javaPrimitiveType!!
+                                        )
+                                        if (m2 != null) {
+                                            m2.invoke(targetAr, true, false)
+                                            true
+                                        } else false
+                                    }
+                                }.getOrDefault(false)
+                                ensureOk = runCatching {
+                                    val m = t.javaClass.methods.firstOrNull { it.name == "ensureActivitiesVisible" }
+                                        ?: findMethodInHierarchy(
+                                            t.javaClass,
+                                            "ensureActivitiesVisible",
+                                            Any::class.java,
+                                            Int::class.javaPrimitiveType!!,
+                                            Boolean::class.javaPrimitiveType!!
+                                        )
+                                    if (m != null) {
+                                        when (m.parameterCount) {
+                                            3 -> {
+                                                m.invoke(t, null, 0, false)
+                                                true
+                                            }
+                                            2 -> {
+                                                m.invoke(t, null, false)
+                                                true
+                                            }
+                                            1 -> {
+                                                m.invoke(t, null)
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else false
+                                }.getOrDefault(false)
+                            }
+                        }
+                    }
+                }
+                if (globalLock != null) {
+                    synchronized(globalLock) { doWake() }
+                } else {
+                    doWake()
+                }
+            } catch (t: Throwable) {
+                errMsg = "${t.javaClass.simpleName}:${t.message}"
+            }
+            return HomeWakeState(
+                activityRecord = ar,
+                task = task,
+                prevLaunchBehind = prevBehind,
+                info = "ar=${ar != null} prevB=$prevBehind cVis=$clientVisOk vis=$visOk ensure=$ensureOk err=$errMsg",
+            )
+        }
+
+        fun restoreHomeActivityAfterBack(controller: Any, state: HomeWakeState?, triggerBack: Boolean) {
+            val targetAr = state?.activityRecord ?: return
+            runCatching {
+                val wms = wmsField?.get(controller) ?: return@runCatching
+                val globalLock = findFieldInHierarchy(wms.javaClass, "mGlobalLock")?.get(wms)
+                val doRestore = {
+                    runCatching {
+                        findFieldInHierarchy(targetAr.javaClass, "mLaunchTaskBehind")
+                            ?.setBoolean(targetAr, state.prevLaunchBehind)
+                    }
+                    if (!triggerBack) {
+                        runCatching {
+                            val m1 = findMethodInHierarchy(targetAr.javaClass, "setVisibility", Boolean::class.javaPrimitiveType!!)
+                            if (m1 != null) {
+                                m1.invoke(targetAr, false)
+                            } else {
+                                findMethodInHierarchy(
+                                    targetAr.javaClass,
+                                    "setVisibility",
+                                    Boolean::class.javaPrimitiveType!!,
+                                    Boolean::class.javaPrimitiveType!!
+                                )?.invoke(targetAr, false, false)
+                            }
+                        }
+                    }
+                }
+                if (globalLock != null) {
+                    synchronized(globalLock) { doRestore() }
+                } else {
+                    doRestore()
+                }
+            }
+        }
+
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
             cls.getDeclaredField(fieldName).apply { isAccessible = true }.getInt(null)
         }.getOrDefault(fallback)
@@ -576,6 +716,7 @@ internal object PredictiveBackToHomeHook {
         private var openingLeash: SurfaceControl? = null
         private var homeSurfaces: List<SurfaceControl> = emptyList()
         private var wpSurfaces: List<SurfaceControl> = emptyList()
+        private var homeWakeState: FrameworkApi.HomeWakeState? = null
         private var lastHomeScale = 1f
         private var boundsWidth = 1080f
         private var boundsHeight = 2400f
@@ -761,6 +902,9 @@ internal object PredictiveBackToHomeHook {
                             SurfaceControl.Transaction().use { tx ->
                                 tx.setAlpha(activeOpen, 1f)
                                 tx.setVisibility(activeOpen, true)
+                                val wake = api.wakeHomeActivityForBack(controller, taskId)
+                                homeWakeState = wake
+                                logInfo("wakeHome(task=$taskId): ${wake.info}")
                                 val revealed = api.collectAndRevealHomeAndWallpaper(controller, taskId, tx)
                                 homeSurfaces = revealed.home
                                 wpSurfaces = revealed.wallpaper
@@ -913,7 +1057,7 @@ internal object PredictiveBackToHomeHook {
             val leash = closingLeash ?: return
             if (!leash.isValid) return
             val p = 1f - (1f - rawProgress) * (1f - rawProgress) // Decelerate curve
-            val scale = 1f - 0.14f * p
+            val scale = 1f - 0.16f * p
             val dir = if (swipeEdge == 0) 1f else -1f
             val baseX = (boundsWidth - boundsWidth * scale) * 0.5f
             val baseY = (boundsHeight - boundsHeight * scale) * 0.5f
@@ -949,7 +1093,7 @@ internal object PredictiveBackToHomeHook {
                 SurfaceControl.Transaction().use { tx ->
                     val oSc = openingLeash
                     val wps = wpSurfaces
-                    val blurPx = ((1f - scale) / 0.14f).coerceIn(0f, 1f).let { (it * 55f).toInt() }
+                    val blurPx = ((1f - scale) / 0.16f).coerceIn(0f, 1f).let { (it * 24f).toInt() }
                     for (i in wps.indices) {
                         val wSc = wps[i]
                         if (wSc.isValid) {
@@ -1083,9 +1227,12 @@ internal object PredictiveBackToHomeHook {
                 }
                 closingLeash = null
                 openingLeash = null
+                val wakeToRestore = homeWakeState
+                homeWakeState = null
                 homeSurfaces = emptyList()
                 wpSurfaces = emptyList()
                 lastHomeScale = 1f
+                api.restoreHomeActivityAfterBack(controller, wakeToRestore, triggerBack)
                 if (triggerBack) {
                     runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
                 }
@@ -1127,9 +1274,12 @@ internal object PredictiveBackToHomeHook {
                 }
                 closingLeash = null
                 openingLeash = null
+                val wakeToRestore = homeWakeState
+                homeWakeState = null
                 homeSurfaces = emptyList()
                 wpSurfaces = emptyList()
                 lastHomeScale = 1f
+                api.restoreHomeActivityAfterBack(controller, wakeToRestore, false)
                 if (reason != "runner-cancelled") {
                     notifyFinishedLocked(false, cb, token)
                 }

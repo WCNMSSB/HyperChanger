@@ -1011,18 +1011,24 @@ bool apply_predback_handoff_start(void *raw_params, const PredBackHandoff &h, Pa
         uint8_t *prop_ptr = nullptr;
         std::memcpy(&prop_ptr, node + 0x38, sizeof(prop_ptr));
         if (prop_ptr != nullptr && !key.empty()) {
-            if (key == "width") {
-                std::memcpy(prop_ptr + 0x10, &new_w, sizeof(float));
-                parsed.width.start = new_w;
-            } else if (key == "height") {
-                std::memcpy(prop_ptr + 0x10, &new_h, sizeof(float));
-                parsed.height.start = new_h;
-            } else if (key == "centerX") {
-                std::memcpy(prop_ptr + 0x10, &new_cx, sizeof(float));
-                parsed.center_x.start = new_cx;
-            } else if (key == "centerY") {
-                std::memcpy(prop_ptr + 0x10, &new_cy, sizeof(float));
-                parsed.center_y.start = new_cy;
+            if (key == "width" || key == "height" || key == "centerX" || key == "centerY") {
+                float vel = 0.0f;
+                std::memcpy(&vel, prop_ptr + 0x1c, sizeof(float));
+                vel *= h.scale;
+                std::memcpy(prop_ptr + 0x1c, &vel, sizeof(float));
+                if (key == "width") {
+                    std::memcpy(prop_ptr + 0x10, &new_w, sizeof(float));
+                    parsed.width.start = new_w;
+                } else if (key == "height") {
+                    std::memcpy(prop_ptr + 0x10, &new_h, sizeof(float));
+                    parsed.height.start = new_h;
+                } else if (key == "centerX") {
+                    std::memcpy(prop_ptr + 0x10, &new_cx, sizeof(float));
+                    parsed.center_x.start = new_cx;
+                } else if (key == "centerY") {
+                    std::memcpy(prop_ptr + 0x10, &new_cy, sizeof(float));
+                    parsed.center_y.start = new_cy;
+                }
             }
             // Do NOT overwrite corner keys: HyperOS expects its native corner spring unit,
             // and writing raw pixel radius (e.g. 108) clamps the exiting window into a capsule/egg.
