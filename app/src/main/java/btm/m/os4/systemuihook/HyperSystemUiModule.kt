@@ -3114,23 +3114,67 @@ class HyperSystemUiModule : XposedModule() {
         }
     }
 
+    private val unifiedClassLoadHookInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val unifiedClassLoadDispatching = ThreadLocal<Boolean>()
+    private val unifiedClassLoadListeners = java.util.concurrent.CopyOnWriteArrayList<(Class<*>) -> Unit>()
+
+    private fun registerUnifiedClassLoadListener(listener: (Class<*>) -> Unit) {
+        unifiedClassLoadListeners.add(listener)
+        if (unifiedClassLoadHookInstalled.compareAndSet(false, true)) {
+            runCatching {
+                val loadClassWithResolve = ClassLoader::class.java.getDeclaredMethod(
+                    "loadClass",
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType,
+                ).apply { isAccessible = true }
+                hook(loadClassWithResolve)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .setId("unified-class-discovery")
+                    .intercept { chain ->
+                        val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
+                        if (unifiedClassLoadDispatching.get() == true) return@intercept loadedClass
+                        val name = loadedClass.name
+                        if (name.startsWith("java.") ||
+                            name.startsWith("javax.") ||
+                            name.startsWith("kotlin.") ||
+                            name.startsWith("kotlinx.") ||
+                            name.startsWith("androidx.") ||
+                            name.startsWith("android.") ||
+                            name.startsWith("dalvik.") ||
+                            name.startsWith("sun.") ||
+                            name.startsWith("libcore.") ||
+                            name.startsWith("org.json.") ||
+                            name.startsWith("org.xml")
+                        ) {
+                            return@intercept loadedClass
+                        }
+                        unifiedClassLoadDispatching.set(true)
+                        try {
+                            val snapshot = unifiedClassLoadListeners
+                            for (i in 0 until snapshot.size) {
+                                runCatching { snapshot[i](loadedClass) }
+                            }
+                        } finally {
+                            unifiedClassLoadDispatching.remove()
+                        }
+                        loadedClass
+                    }
+                btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Installed unified single-layer class discovery hook")
+            }.onFailure { error ->
+                unifiedClassLoadHookInstalled.set(false)
+                btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.ERROR, TAG, "Could not install unified class discovery hook", error)
+            }
+        }
+    }
+
     private fun installSoftGlassThemeClassLoadGuard(preferences: SharedPreferences) {
         if (!ModuleSafetyRuntime.allows(SafetySection.GLASS)) return
-        runCatching {
-            hook(ClassLoader::class.java.getMethod("loadClass", String::class.java))
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .setId("soft-glass-theme:plugin-class-load")
-                .intercept { chain ->
-                    val result = chain.proceed()
-                    if (result is Class<*> && result.name == MIUI_THEME_UTILS_CLASS) {
-                        installSoftGlassThemePluginClass(result, preferences)
-                    }
-                    result
-                }
-            btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Installed plugin ThemeUtils class-load guard")
-        }.onFailure { error ->
-            btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.WARN, TAG, "Could not install plugin ThemeUtils class-load guard", error)
+        registerUnifiedClassLoadListener { result ->
+            if (result.name == MIUI_THEME_UTILS_CLASS) {
+                installSoftGlassThemePluginClass(result, preferences)
+            }
         }
+        btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Registered plugin ThemeUtils class-load guard")
     }
 
     private fun installSoftGlassThemePluginClass(
@@ -3864,15 +3908,7 @@ class HyperSystemUiModule : XposedModule() {
         systemUiClassLoader: ClassLoader,
     ) {
         runCatching {
-            val loadClassMethod = ClassLoader::class.java.getMethod("loadClass", String::class.java)
-            // ClassLoader.loadClass(String, boolean) is protected on Android.  Looking it up
-            // with getMethod() throws before either discovery hook is installed, which leaves
-            // lazily loaded SystemUI plugin classes invisible to the module.
-            val loadClassWithResolveMethod = ClassLoader::class.java.getDeclaredMethod(
-                "loadClass",
-                String::class.java,
-                Boolean::class.javaPrimitiveType,
-            ).apply { isAccessible = true }
+
             fun handleLoadedClass(loadedClass: Class<*>) {
                 if (controlCenterClassDiscoveryInProgress.get() == true) return
                 controlCenterClassDiscoveryInProgress.set(true)
@@ -3957,22 +3993,7 @@ class HyperSystemUiModule : XposedModule() {
                     controlCenterClassDiscoveryInProgress.remove()
                 }
             }
-            hook(loadClassMethod)
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .setId("dynamic-island-class-discovery")
-                .intercept { chain ->
-                    val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                    handleLoadedClass(loadedClass)
-                    loadedClass
-                }
-            hook(loadClassWithResolveMethod)
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .setId("dynamic-island-class-discovery-resolve")
-                .intercept { chain ->
-                    val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                    handleLoadedClass(loadedClass)
-                    loadedClass
-                }
+            registerUnifiedClassLoadListener(::handleLoadedClass)
             // The plugin may have loaded before SystemUI delivered its package callback.
             runCatching { systemUiClassLoader.loadClass(CONTROL_CENTER_EDIT_BUTTON_CONTROLLER_CLASS) }
                 .getOrNull()
@@ -10924,15 +10945,10 @@ class HyperSystemUiModule : XposedModule() {
         controlCenterRadiusRuntime = ControlCenterRadiusRuntimeSettings(preferences)
         // MIUI loads its Control Center implementation through a plugin class loader.
         // Discover target classes at the point that loader resolves them.
-        hook(ClassLoader::class.java.getMethod("loadClass", String::class.java))
-            .setExceptionMode(ExceptionMode.PROTECTIVE)
-            .setId("control-center-class-discovery")
-            .intercept { chain ->
-                val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                installLoadedCornerRadiusHook(loadedClass, preferences)
-                installLoadedVolumePanelHook(loadedClass, preferences)
-                loadedClass
-            }
+        registerUnifiedClassLoadListener { loadedClass ->
+            installLoadedCornerRadiusHook(loadedClass, preferences)
+            installLoadedVolumePanelHook(loadedClass, preferences)
+        }
 
         if (ModuleSafetyRuntime.allows(SafetySection.CONTROL_CENTER)) hook(View::class.java.getMethod("setBackground", Drawable::class.java))
             .setExceptionMode(ExceptionMode.PROTECTIVE)
