@@ -856,55 +856,24 @@ internal object PredictiveBackToHomeHook {
 
         private fun onBackInvoked() {
             logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
-            val startScale: Float
-            val startPosX: Float
-            val startPosY: Float
-            val startCorner: Float
-            val endScale: Float
-            val targetX: Float
-            val targetY: Float
-            synchronized(lock) {
-                if (finished) return
-                startScale = lastScale
-                startPosX = lastPosX
-                startPosY = lastPosY
-                startCorner = lastCorner
-                endScale = (startScale * 0.72f).coerceAtLeast(0.55f)
-                val dir = if (lastSwipeEdge == 0) 1f else -1f
-                targetX = (boundsWidth - boundsWidth * endScale) * 0.5f + dir * boundsWidth * 0.08f
-                targetY = (boundsHeight - boundsHeight * endScale) * 0.5f + boundsHeight * 0.03f
-            }
-            // Animate away from the current predictive-back window first; invoke the app's
-            // back callback in complete() once alpha reaches 0 so WM doesn't snap back to fullscreen.
-            animateSettlement(
-                durationMs = 160L,
-                triggerBack = true,
-                fromScale = startScale,
-                toScale = endScale,
-                fromX = startPosX,
-                toX = targetX,
-                fromY = startPosY,
-                toY = targetY,
-                fromCorner = startCorner,
-                toCorner = max(startCorner, 120f),
-                fromAlpha = 1f,
-                toAlpha = 0f,
-            )
+            // Finish synchronously without delaying origCallback or leaving the inner Task SC
+            // shrunk inside HyperOS Launcher's own close-to-icon transition leash.
+            complete(triggerBack = true)
         }
 
         private fun applyProgressLocked(rawProgress: Float, touchY: Float, swipeEdge: Int) {
             val leash = closingLeash ?: return
             if (!leash.isValid) return
             val p = 1f - (1f - rawProgress) * (1f - rawProgress) // Decelerate curve
-            val scale = 1f - 0.16f * p
+            val scale = 1f - 0.14f * p
             val dir = if (swipeEdge == 0) 1f else -1f
             val baseX = (boundsWidth - boundsWidth * scale) * 0.5f
             val baseY = (boundsHeight - boundsHeight * scale) * 0.5f
-            val shiftX = dir * boundsWidth * 0.035f * p
-            val shiftY = ((touchY - startY) * 0.14f).coerceIn(-boundsHeight * 0.045f, boundsHeight * 0.045f)
+            val shiftX = dir * boundsWidth * 0.032f * p
+            val shiftY = ((touchY - startY) * 0.12f).coerceIn(-boundsHeight * 0.04f, boundsHeight * 0.04f)
             val posX = baseX + shiftX
             val posY = baseY + shiftY
-            val corner = (112f * p) / scale.coerceAtLeast(0.1f)
+            val corner = (108f * p) / scale.coerceAtLeast(0.1f)
             val homeScale = 1.04f - 0.04f * p
 
             lastScale = scale
@@ -1036,7 +1005,7 @@ internal object PredictiveBackToHomeHook {
                 if (finished) return
                 finished = true
                 val scToReset = closingLeash
-                if (!triggerBack && scToReset != null && scToReset.isValid) {
+                if (scToReset != null && scToReset.isValid) {
                     applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                 }
                 val cb = finishedCallback
@@ -1066,26 +1035,7 @@ internal object PredictiveBackToHomeHook {
                     runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
                 }
                 notifyFinishedLocked(triggerBack, cb, token)
-                if (triggerBack && scToReset != null) {
-                    animHandler.postDelayed({
-                        if (scToReset.isValid) {
-                            runCatching {
-                                SurfaceControl.Transaction().use { tx ->
-                                    api.txSetWindowCropMethod?.invoke(tx, scToReset, boundsWidth.toInt(), boundsHeight.toInt())
-                                    if (api.txSetScaleMethod != null) {
-                                        api.txSetScaleMethod.invoke(tx, scToReset, 1f, 1f)
-                                    } else {
-                                        api.txSetMatrixMethod.invoke(tx, scToReset, 1f, 0f, 0f, 1f)
-                                    }
-                                    tx.setPosition(scToReset, 0f, 0f)
-                                    api.txSetCornerRadiusMethod?.invoke(tx, scToReset, 0f)
-                                    tx.setAlpha(scToReset, 1f)
-                                    tx.apply()
-                                }
-                            }
-                        }
-                    }, 500L)
-                }
+
             }
             activeSession.compareAndSet(this, null)
         }
