@@ -182,6 +182,10 @@ internal object PredictiveBackToHomeHook {
 
         val targetModeField: Field = remoteTargetClass.getField("mode")
         val targetLeashField: Field = remoteTargetClass.getField("leash")
+        val targetTaskIdField: Field? = runCatching { remoteTargetClass.getField("taskId") }.getOrNull()
+        val wmsRootField: Field? = runCatching {
+            wmsField?.type?.getField("mRoot")
+        }.getOrNull()
         val targetScreenBoundsField: Field? = runCatching { remoteTargetClass.getField("screenSpaceBounds") }.getOrNull()
         val targetLocalBoundsField: Field? = runCatching { remoteTargetClass.getField("localBounds") }.getOrNull()
 
@@ -245,6 +249,28 @@ internal object PredictiveBackToHomeHook {
                 Float::class.javaPrimitiveType,
                 Float::class.javaPrimitiveType,
             )
+        }.getOrNull()
+        val txSetRelativeLayerMethod: Method? = runCatching {
+            SurfaceControl.Transaction::class.java.getMethod(
+                "setRelativeLayer",
+                SurfaceControl::class.java,
+                SurfaceControl::class.java,
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull()
+
+        fun findTaskSurfaceControl(controller: Any, taskId: Int): SurfaceControl? = runCatching {
+            if (taskId <= 0) return@runCatching null
+            val wms = wmsField?.get(controller) ?: return@runCatching null
+            val root = wmsRootField?.get(wms) ?: wms.javaClass.getField("mRoot").get(wms) ?: return@runCatching null
+            val anyTask = root.javaClass.methods.firstOrNull {
+                it.name == "anyTaskForId" && it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+            } ?: return@runCatching null
+            val task = anyTask.invoke(root, taskId) ?: return@runCatching null
+            val getSc = task.javaClass.methods.firstOrNull {
+                it.name == "getSurfaceControl" && it.parameterCount == 0
+            }
+            (getSc?.invoke(task) as? SurfaceControl)?.takeIf { it.isValid }
         }.getOrNull()
 
         private fun readStaticInt(cls: Class<*>, fieldName: String, fallback: Int): Int = runCatching {
@@ -547,9 +573,12 @@ internal object PredictiveBackToHomeHook {
                     if (target == null) return@forEach
                     val mode = runCatching { api.targetModeField.getInt(target) }.getOrDefault(-1)
                     val leash = runCatching { api.targetLeashField.get(target) as? SurfaceControl }.getOrNull()
-                    logInfo("target: mode=$mode valid=${leash?.isValid == true} leash=$leash")
-                    if (mode == MODE_CLOSING && leash != null && leash.isValid) {
-                        closingLeash = leash
+                    val taskId = runCatching { api.targetTaskIdField?.getInt(target) ?: -1 }.getOrDefault(-1)
+                    val realTaskSc = api.findTaskSurfaceControl(controller, taskId)
+                    logInfo("target: mode=$mode taskId=$taskId valid=${leash?.isValid == true} leash=$leash taskSc=$realTaskSc")
+                    if (mode == MODE_CLOSING && (realTaskSc != null || (leash != null && leash.isValid))) {
+                        val activeSc = realTaskSc ?: leash!!
+                        closingLeash = activeSc
                         val rect = runCatching {
                             (api.targetScreenBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
                                 ?: (api.targetLocalBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
@@ -560,22 +589,21 @@ internal object PredictiveBackToHomeHook {
                         }
                         runCatching {
                             SurfaceControl.Transaction().use { tx ->
-                                tx.setVisibility(leash, true)
-                                tx.setAlpha(leash, 1f)
-                                api.txSetLayerMethod?.invoke(tx, leash, 100)
-                                api.txSetWindowCropMethod?.invoke(tx, leash, boundsWidth.toInt(), boundsHeight.toInt())
+                                tx.setVisibility(activeSc, true)
+                                tx.setAlpha(activeSc, 1f)
+                                api.txSetWindowCropMethod?.invoke(tx, activeSc, boundsWidth.toInt(), boundsHeight.toInt())
                                 tx.apply()
                             }
                         }.onFailure { err ->
                             logWarn("onAnimationStart closing tx failed", err)
                         }
-                    } else if (mode == MODE_OPENING && leash != null && leash.isValid) {
-                        openingLeash = leash
+                    } else if (mode == MODE_OPENING && (realTaskSc != null || (leash != null && leash.isValid))) {
+                        val activeOpen = realTaskSc ?: leash!!
+                        openingLeash = activeOpen
                         runCatching {
                             SurfaceControl.Transaction().use { tx ->
-                                tx.setAlpha(leash, 1f)
-                                tx.setVisibility(leash, true)
-                                api.txSetLayerMethod?.invoke(tx, leash, 0)
+                                tx.setAlpha(activeOpen, 1f)
+                                tx.setVisibility(activeOpen, true)
                                 tx.apply()
                             }
                         }.onFailure { err ->
@@ -583,7 +611,22 @@ internal object PredictiveBackToHomeHook {
                         }
                     }
                 }
-                logInfo("onAnimationStart bound: closing=${closingLeash?.isValid == true} opening=${openingLeash?.isValid == true} size=${boundsWidth.toInt()}x${boundsHeight.toInt()}")
+                val cSc = closingLeash
+                val oSc = openingLeash
+                if (cSc != null && oSc != null && cSc.isValid && oSc.isValid) {
+                    runCatching {
+                        SurfaceControl.Transaction().use { tx ->
+                            if (api.txSetRelativeLayerMethod != null) {
+                                api.txSetRelativeLayerMethod.invoke(tx, cSc, oSc, 1)
+                            } else {
+                                api.txSetLayerMethod?.invoke(tx, oSc, 0)
+                                api.txSetLayerMethod?.invoke(tx, cSc, 100)
+                            }
+                            tx.apply()
+                        }
+                    }.onFailure { err -> logWarn("setRelativeLayer failed", err) }
+                }
+                logInfo("onAnimationStart bound: closing=${closingLeash?.isValid == true} opening=${openingLeash?.isValid == true} size=${boundsWidth.toInt()}x${boundsHeight.toInt()} closingSc=$cSc")
                 if (lastProgress > 0.001f) {
                     applyProgressLocked(lastProgress, lastTouchY, lastSwipeEdge)
                 }
@@ -729,7 +772,6 @@ internal object PredictiveBackToHomeHook {
             runCatching {
                 SurfaceControl.Transaction().use { tx ->
                     tx.setVisibility(leash, true)
-                    api.txSetLayerMethod?.invoke(tx, leash, 100)
                     api.txSetWindowCropMethod?.invoke(tx, leash, boundsWidth.toInt(), boundsHeight.toInt())
                     val matrixErr = runCatching {
                         if (api.txSetScaleMethod != null) {
@@ -800,8 +842,10 @@ internal object PredictiveBackToHomeHook {
             synchronized(lock) {
                 if (finished) return
                 finished = true
-                if (!triggerBack) {
-                    closingLeash?.let { if (it.isValid) applyTransform(it, 1f, 0f, 0f, 0f, 1f) }
+                closingLeash?.let { sc ->
+                    if (sc.isValid) {
+                        applyTransform(sc, 1f, 0f, 0f, 0f, if (triggerBack) 1f else 1f)
+                    }
                 }
                 val cb = finishedCallback
                 val token = prepareOpenToken
