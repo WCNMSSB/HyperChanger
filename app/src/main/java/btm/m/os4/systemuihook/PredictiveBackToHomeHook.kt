@@ -951,7 +951,7 @@ internal object PredictiveBackToHomeHook {
                         if (wps.isNotEmpty() && api.txSetRelativeLayerMethod != null) {
                             val firstWp = wps[0]
                             if (firstWp.isValid) {
-                                runCatching { api.txSetRelativeLayerMethod.invoke(tx, oSc, firstWp, 1) }
+                                runCatching { api.txSetRelativeLayerMethod?.invoke(tx, oSc, firstWp, 1) }
                             }
                         }
                         runCatching { api.txSetRelativeLayerMethod?.invoke(tx, leash, oSc, 1) }
