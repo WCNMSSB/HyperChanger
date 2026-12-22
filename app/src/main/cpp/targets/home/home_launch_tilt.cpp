@@ -1023,12 +1023,9 @@ bool apply_predback_handoff_start(void *raw_params, const PredBackHandoff &h, Pa
             } else if (key == "centerY") {
                 std::memcpy(prop_ptr + 0x10, &new_cy, sizeof(float));
                 parsed.center_y.start = new_cy;
-            } else if (is_corner_key(key)) {
-                std::memcpy(prop_ptr + 0x10, &h.corner_px, sizeof(float));
-                if (key == "cornerTLX" || key == "radius") {
-                    parsed.corner.start = h.corner_px;
-                }
             }
+            // Do NOT overwrite corner keys: HyperOS expects its native corner spring unit,
+            // and writing raw pixel radius (e.g. 108) clamps the exiting window into a capsule/egg.
         }
         node = rb_next(node, end_node);
     }

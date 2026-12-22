@@ -921,7 +921,7 @@ internal object PredictiveBackToHomeHook {
             val shiftY = ((touchY - startY) * 0.12f).coerceIn(-boundsHeight * 0.04f, boundsHeight * 0.04f)
             val posX = baseX + shiftX
             val posY = baseY + shiftY
-            val corner = (108f * p) / scale.coerceAtLeast(0.1f)
+            val corner = (68f * p) / scale.coerceAtLeast(0.1f)
             val homeScale = 1.04f - 0.04f * p
 
             lastScale = scale
