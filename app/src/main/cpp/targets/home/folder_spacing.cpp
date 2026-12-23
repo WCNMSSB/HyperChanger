@@ -1088,6 +1088,8 @@ void *worker(void *) {
 }
 } // namespace
 
+void start_folder_spacing();
+
 void refresh_home_effects_on_load() {
     // Never block com.miui.home's main thread inside dlopen("libapp.so") waiting on
     // observer_mutex or scanning the 34MB libapp.so image (causes 5s input ANRs).
