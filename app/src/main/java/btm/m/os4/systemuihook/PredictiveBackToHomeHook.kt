@@ -1053,39 +1053,12 @@ internal object PredictiveBackToHomeHook {
         }
 
         private fun onBackInvoked() {
-            logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
-            // Publish the shrunk pose for com.miui.home if it runs startSFAnimation,
-            // AND settle smoothly from the current drag pose ourselves instead of snapping
-            // back to fullscreen (HyperOS 4 does not reliably invoke startSFAnimation on
-            // predictive back-to-home commits).
+            logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true} scale=$lastScale")
+            // Publish the exact drag release pose and immediately hand off to com.miui.home's
+            // close-to-icon SFAnimation so the gesture plays as one continuous animation instead
+            // of a 175ms fade-out followed by a second launcher close animation.
             writeHandoffForHome()
-            val hasLeash = synchronized(lock) { !finished && closingLeash?.isValid == true }
-            if (!hasLeash) {
-                complete(triggerBack = true)
-                return
-            }
-            val startScale = lastScale.coerceIn(0.65f, 1f)
-            val startX = lastPosX
-            val startY = lastPosY
-            val startCorner = lastCorner
-            val endScale = (startScale * 0.80f).coerceAtLeast(0.64f)
-            val dir = if (lastSwipeEdge == 0) 1f else -1f
-            val targetX = (boundsWidth - boundsWidth * endScale) * 0.5f + dir * boundsWidth * 0.055f
-            val targetY = (boundsHeight - boundsHeight * endScale) * 0.5f + boundsHeight * 0.03f
-            animateSettlement(
-                durationMs = 175L,
-                triggerBack = true,
-                fromScale = startScale,
-                toScale = endScale,
-                fromX = startX,
-                toX = targetX,
-                fromY = startY,
-                toY = targetY,
-                fromCorner = startCorner,
-                toCorner = max(startCorner, 88f),
-                fromAlpha = 1f,
-                toAlpha = 0f,
-            )
+            complete(triggerBack = true)
         }
 
         private fun applyProgressLocked(rawProgress: Float, touchY: Float, swipeEdge: Int) {
@@ -1239,7 +1212,9 @@ internal object PredictiveBackToHomeHook {
                 val scToReset = closingLeash
                 if (scToReset != null && scToReset.isValid) {
                     if (triggerBack) {
-                        applyTransform(scToReset, lastScale, lastPosX, lastPosY, lastCorner, 0f)
+                        // Keep the closing leash visible at the release pose (alpha=1f) so
+                        // com.miui.home takes over seamlessly without a blank frame.
+                        applyTransform(scToReset, lastScale, lastPosX, lastPosY, lastCorner, 1f)
                     } else {
                         applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                     }
