@@ -1211,13 +1211,10 @@ internal object PredictiveBackToHomeHook {
                 finished = true
                 val scToReset = closingLeash
                 if (scToReset != null && scToReset.isValid) {
-                    if (triggerBack) {
-                        // Keep the closing leash visible at the release pose (alpha=1f) so
-                        // com.miui.home takes over seamlessly without a blank frame.
-                        applyTransform(scToReset, lastScale, lastPosX, lastPosY, lastCorner, 1f)
-                    } else {
-                        applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
-                    }
+                    // Always reset the real Task SurfaceControl back to identity (1f, 0f, 0f, 0f, 1f)
+                    // before handing off so com.miui.home's SFAnimation does NOT compound a second
+                    // handoff scale/offset on top of the predictive back transform (double-shrink).
+                    applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                 }
                 val cb = finishedCallback
                 val token = prepareOpenToken
