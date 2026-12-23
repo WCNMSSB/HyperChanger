@@ -86,6 +86,22 @@ std::atomic<uint64_t> g_start_calls{0};
 std::atomic<uint64_t> g_hw_rewrites{0};
 std::atomic<uint64_t> g_tilt_takeovers{0};
 std::atomic<uint64_t> g_icon_noclip_rewrites{0};
+std::atomic<uint64_t> g_tx_frames{0};
+std::atomic<uint64_t> g_nz_frames{0};
+std::atomic<uint64_t> g_zero_env_frames{0};
+std::atomic<uint64_t> g_cancel_status0{0};
+std::atomic<uint64_t> g_cancel_adjust{0};
+std::atomic<uint64_t> g_cancel_stop{0};
+std::atomic<uint64_t> g_cancel_restart{0};
+std::atomic<int> g_last_tx_rc{0};
+std::atomic<int> g_last_sf_status{-99};
+std::atomic<int> g_last_rx_mrad{0};
+std::atomic<int> g_last_ry_mrad{0};
+std::atomic<int> g_last_depth{0};
+std::atomic<int> g_last_env_x1000{0};
+std::atomic<int> g_last_sy_x1000{0};
+std::atomic<int> g_last_anim_type{-1};
+std::atomic<int> g_last_is_open{-1};
 std::atomic<float> g_display_w{0.0f};
 std::atomic<float> g_display_h{0.0f};
 LaunchCurveConfig g_cfg{};
@@ -332,12 +348,32 @@ void *resolve_symbol(const MappedElfView &elf, const char *name) {
 void write_status_file(const char *state) {
     FILE *fp = std::fopen(kStatusPath, "w");
     if (fp == nullptr) return;
-    std::fprintf(fp, "%s start=%llu hw=%llu tilt=%llu noclip=%llu\n",
-                 state,
-                 static_cast<unsigned long long>(g_start_calls.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_hw_rewrites.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_tilt_takeovers.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_icon_noclip_rewrites.load(std::memory_order_relaxed)));
+    std::fprintf(
+        fp,
+        "%s start=%llu hw=%llu tilt=%llu noclip=%llu frames=%llu nz=%llu zenv=%llu "
+        "c_st0=%llu c_adj=%llu c_stop=%llu c_new=%llu tx_rc=%d st=%d type=%d open=%d "
+        "rx=%.4f ry=%.4f env=%.3f sy=%.3f depth=%d\n",
+        state,
+        static_cast<unsigned long long>(g_start_calls.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_hw_rewrites.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_tilt_takeovers.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_icon_noclip_rewrites.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_tx_frames.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_nz_frames.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_zero_env_frames.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_cancel_status0.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_cancel_adjust.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_cancel_stop.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_cancel_restart.load(std::memory_order_relaxed)),
+        g_last_tx_rc.load(std::memory_order_relaxed),
+        g_last_sf_status.load(std::memory_order_relaxed),
+        g_last_anim_type.load(std::memory_order_relaxed),
+        g_last_is_open.load(std::memory_order_relaxed),
+        static_cast<float>(g_last_rx_mrad.load(std::memory_order_relaxed)) / 1000.0f,
+        static_cast<float>(g_last_ry_mrad.load(std::memory_order_relaxed)) / 1000.0f,
+        static_cast<float>(g_last_env_x1000.load(std::memory_order_relaxed)) / 1000.0f,
+        static_cast<float>(g_last_sy_x1000.load(std::memory_order_relaxed)) / 1000.0f,
+        g_last_depth.load(std::memory_order_relaxed));
     std::fclose(fp);
 }
 
@@ -779,6 +815,7 @@ void apply_tilt_3d_frame(void *tx_buf, const ActiveAnim &a, float p, float t_sec
     envelope *= size_fade * size_fade * (3.0f - 2.0f * size_fade);
 
     if (envelope <= 0.0005f) {
+        g_zero_env_frames.fetch_add(1, std::memory_order_relaxed);
         reset_surface_rotation(tx_buf, a.raw_sc);
         return;
     }
@@ -810,6 +847,15 @@ void apply_tilt_3d_frame(void *tx_buf, const ActiveAnim &a, float p, float t_sec
         est_scale_y = std::max(0.06f, std::max(sx, sy));
     }
     const float dyn_space_depth = a.screen_depth / est_scale_y;
+
+    g_nz_frames.fetch_add(1, std::memory_order_relaxed);
+    g_last_rx_mrad.store(static_cast<int>(rot_x * 1000.0f), std::memory_order_relaxed);
+    g_last_ry_mrad.store(static_cast<int>(rot_y * 1000.0f), std::memory_order_relaxed);
+    g_last_env_x1000.store(static_cast<int>(envelope * 1000.0f), std::memory_order_relaxed);
+    g_last_sy_x1000.store(static_cast<int>(est_scale_y * 1000.0f), std::memory_order_relaxed);
+    g_last_depth.store(static_cast<int>(dyn_space_depth), std::memory_order_relaxed);
+    g_last_anim_type.store(a.params.anim_type, std::memory_order_relaxed);
+    g_last_is_open.store(a.is_open ? 1 : 0, std::memory_order_relaxed);
 
     void *sp_sc_storage = a.raw_sc;
     g_tx_set_surface_rotation(
@@ -858,8 +904,14 @@ void *anim_worker_thread(void *) {
         }
 
         if (has_work) {
-            g_tx_apply(tx_buf, false, true);
+            const int rc = g_tx_apply(tx_buf, false, true);
+            g_last_tx_rc.store(rc, std::memory_order_relaxed);
+            g_tx_frames.fetch_add(1, std::memory_order_relaxed);
             g_tx_clear(tx_buf);
+        }
+
+        if (!completed.empty()) {
+            write_status_file("active-tilt3d");
         }
 
         for (auto &c : completed) {
@@ -885,7 +937,7 @@ void ensure_worker_started() {
     }
 }
 
-void cancel_active_for(void *tx, void *raw_sc) {
+void cancel_active_for(void *tx, void *raw_sc, std::atomic<uint64_t> *reason_counter = nullptr) {
     if (raw_sc == nullptr) return;
     std::vector<ActiveAnim> removed;
     {
@@ -901,6 +953,9 @@ void cancel_active_for(void *tx, void *raw_sc) {
         }
     }
     if (!removed.empty()) {
+        if (reason_counter != nullptr) {
+            reason_counter->fetch_add(removed.size(), std::memory_order_relaxed);
+        }
         for (auto &r : removed) {
             restore_layer_state(tx, r);
             if (g_dec_strong != nullptr && r.raw_sc != nullptr) {
@@ -925,6 +980,10 @@ void cancel_active_by_anim_id(int anim_id) {
             }
         }
     }
+    if (!removed.empty()) {
+        g_cancel_status0.fetch_add(removed.size(), std::memory_order_relaxed);
+        write_status_file("active-tilt3d");
+    }
     if (!removed.empty() && g_tx_ctor != nullptr && g_tx_clear != nullptr && g_tx_apply != nullptr) {
         alignas(16) uint8_t tx_buf[1024]{};
         g_tx_ctor(tx_buf);
@@ -942,6 +1001,7 @@ void cancel_active_by_anim_id(int anim_id) {
 }
 
 void hooked_on_sf_anim_status(void *listener, int status, int anim_id) {
+    g_last_sf_status.store(status, std::memory_order_relaxed);
     // status == 0 is End in HyperOS 4 (verified statically in libapp_launcher.so @ 0x74c7a0).
     // Immediately cancel and flatten 3D rotation when SF ends the animation so our async worker
     // never applies a stale dyn_space_depth after SF resets scaleY to 1.0.
@@ -1228,7 +1288,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
         return result;
     }
 
-    cancel_active_for(tx, raw_sc);
+    cancel_active_for(tx, raw_sc, &g_cancel_restart);
 
     ActiveAnim anim{};
     anim.raw_sc = raw_sc;
@@ -1317,7 +1377,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
 void *hooked_adjust_sf_animation(void *tx, const void *sp_sc, const void *sp_params) {
     void *raw_sc = (sp_sc != nullptr) ? *static_cast<void *const *>(sp_sc) : nullptr;
     if (raw_sc != nullptr) {
-        cancel_active_for(tx, raw_sc);
+        cancel_active_for(tx, raw_sc, &g_cancel_adjust);
     }
     const LaunchCurveConfig cfg = read_curve_config();
     if ((cfg.enabled || cfg.icon_no_clip) && sp_params != nullptr) {
@@ -1340,7 +1400,7 @@ void *hooked_adjust_sf_animation(void *tx, const void *sp_sc, const void *sp_par
 void *hooked_stop_sf_animation(void *tx, const void *sp_sc, int anim_id) {
     if (sp_sc != nullptr) {
         void *raw_sc = *static_cast<void *const *>(sp_sc);
-        cancel_active_for(tx, raw_sc);
+        cancel_active_for(tx, raw_sc, &g_cancel_stop);
     }
     return g_orig_stop_sf(tx, sp_sc, anim_id);
 }
