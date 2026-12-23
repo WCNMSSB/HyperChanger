@@ -236,6 +236,40 @@ std::optional<uint32_t> allocate_branch(uintptr_t target, uintptr_t destination,
             return 0x14000000 | (static_cast<uint32_t>(relative / 4) & 0x03ffffff);
         }
     }
+    // Fallback: scan /proc/self/maps for actual free gaps within +/-128MB.
+    std::ifstream maps("/proc/self/maps");
+    std::vector<home_effects::AddressRange> ranges;
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long long begin = 0, end = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx", &begin, &end) == 2 && end > begin)
+            ranges.push_back({static_cast<uintptr_t>(begin), static_cast<uintptr_t>(end)});
+    }
+    for (uintptr_t hint : home_effects::island_candidates(ranges, target, page_size, page_size)) {
+        void *page = mmap(reinterpret_cast<void *>(hint), page_size,
+                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | 0x100000, -1, 0);
+        if (page == MAP_FAILED) continue;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(page);
+        const intptr_t relative = static_cast<intptr_t>(address) - static_cast<intptr_t>(target);
+        if (address != hint || relative < -kReach || relative >= kReach || relative % 4 != 0) {
+            munmap(page, page_size);
+            continue;
+        }
+        const std::array<uint32_t, 8> island{
+            continuation ? 0x58000091U : 0x58000090U,
+            continuation ? 0x580000b0U : 0xd61f0200U,
+            0xd61f0200, 0xd503201f,
+            static_cast<uint32_t>(continuation ? continuation : destination),
+            static_cast<uint32_t>((continuation ? continuation : destination) >> 32),
+            static_cast<uint32_t>(destination), static_cast<uint32_t>(destination >> 32)};
+        std::memcpy(page, island.data(), sizeof(island));
+        __builtin___clear_cache(static_cast<char *>(page), static_cast<char *>(page) + sizeof(island));
+        if (mprotect(page, page_size, PROT_READ | PROT_EXEC) != 0) {
+            munmap(page, page_size);
+            continue;
+        }
+        return 0x14000000 | (static_cast<uint32_t>(relative / 4) & 0x03ffffff);
+    }
     return {};
 }
 
@@ -491,22 +525,34 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
     const bool dynamic = blur || appearance.radius || appearance.blur || menu.color_mode >= 2 ||
                          menu.blur || menu.dim != 100 || viewport || appearance.icon_tenths || menu.glass.enabled;
     const auto *resolved = dynamic ? appearance_map(mappings) : nullptr;
+    int last_install_err = 0;
     const auto install = [&](auto &gates, const Result &target, uint32_t expected,
                              void (*entry)(), const char *label) {
-        if (target.status != MatchStatus::unique || !expected) return false;
+        last_install_err = 0;
+        if (target.status != MatchStatus::unique || !expected) { last_install_err = 1; return false; }
         const uintptr_t pc = target.offset;
         const auto source = source_at(mappings, pc);
-        if (!source) return false;
+        if (!source) { last_install_err = 2; return false; }
         for (auto &gate : gates) {
-            if (gate.address == pc && gate.source == *source)
-                return gate.original == expected && write_native_gate(gate, true);
+            if (gate.address == pc && gate.source == *source) {
+                if (gate.original != expected) { last_install_err = 4; return false; }
+                const bool ok = write_native_gate(gate, true);
+                if (!ok) last_install_err = 7;
+                return ok;
+            }
         }
         uint32_t live = 0;
-        if (gates.size() >= kMaxSlots || !nhk::safe_read(pc, std::as_writable_bytes(std::span(&live, 1)))
-            || live != expected) return false;
+        if (gates.size() >= kMaxSlots) { last_install_err = 3; return false; }
+        if (!nhk::safe_read(pc, std::as_writable_bytes(std::span(&live, 1))) || live != expected) {
+            last_install_err = 4;
+            return false;
+        }
         const auto branch = allocate_branch(pc, reinterpret_cast<uintptr_t>(entry), pc + 4);
-        if (!branch || source_at(inventory(), pc) != source) return false;
-        return write_native_gate(gates.emplace_back(NativeGate{pc, *source, expected, *branch, 0, label}), true);
+        if (!branch) { last_install_err = 5; return false; }
+        if (source_at(inventory(), pc) != source) { last_install_err = 6; return false; }
+        const bool ok = write_native_gate(gates.emplace_back(NativeGate{pc, *source, expected, *branch, 0, label}), true);
+        if (!ok) last_install_err = 7;
+        return ok;
     };
     const auto apply = [&](auto &gates, Site id, void (*entry)(), const char *label) {
         return resolved && install(gates, resolved->sites[id], resolved->words[id], entry, label);
@@ -590,7 +636,7 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
         std::snprintf(
             status,
             sizeof(status),
-            "vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d\n",
+            "vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d err=%d\n",
             viewport,
             resolved ? 1 : 0,
             static_cast<int>(abi),
@@ -600,7 +646,8 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
             ok_ep ? 1 : 0,
             ok_div ? 1 : 0,
             ok_wrap ? 1 : 0,
-            enabled ? 1 : 0);
+            enabled ? 1 : 0,
+            last_install_err);
         if (std::strcmp(status, last_edge_status) != 0) {
             std::strncpy(last_edge_status, status, sizeof(last_edge_status) - 1);
             last_edge_status[sizeof(last_edge_status) - 1] = '\0';
@@ -742,6 +789,150 @@ void install_full_glass(const home_full_glass::Locations &resolved,
     }
 }
 
+struct DockRvaCache {
+    uint32_t magic = 0x4843444bU; // "HCDK"
+    uint32_t version = 1;
+    std::array<uint8_t, 16> build_id{};
+    std::array<uint64_t, 2> class_headers{};
+    std::array<uint64_t, 4> effect_rvas{};
+    std::array<uint32_t, 4> effect_orig{};
+    std::array<uint64_t, 6> gate_rvas{};
+    std::array<uint32_t, 6> gate_orig{};
+    std::array<uint32_t, 6> gate_repl{};
+    uint32_t gate_mask = 0;
+};
+
+std::string dock_cache_path() {
+    return "/data/user/" + std::to_string(getuid() / 100000) + "/com.miui.home/files/hc_dock_rva_cache";
+}
+
+std::optional<std::array<uint8_t, 16>> read_generation_build_id(const std::vector<nhk::ExecutableMapping> &generation, uintptr_t &load_bias) {
+    load_bias = 0;
+    if (generation.empty()) return {};
+    const auto key = nhk::generation_key(generation.front());
+    if (!key || !key->load_bias) return {};
+    std::array<uint8_t, 16> build{};
+    if (!nhk::safe_read(key->load_bias + 0x1d8, std::as_writable_bytes(std::span(build)))) return {};
+    load_bias = key->load_bias;
+    return build;
+}
+
+bool try_install_native_dock_from_cache(
+        const std::vector<nhk::ExecutableMapping> &generation,
+        const folder_spacing::MaterialSettings &settings) {
+    uintptr_t load_bias = 0;
+    const auto build = read_generation_build_id(generation, load_bias);
+    if (!build) return false;
+    DockRvaCache cache{};
+    {
+        std::ifstream file(dock_cache_path(), std::ios::binary);
+        if (!file) return false;
+        file.read(reinterpret_cast<char *>(&cache), sizeof(cache));
+        if (file.gcount() != static_cast<std::streamsize>(sizeof(cache))) return false;
+    }
+    if (cache.magic != 0x4843444bU || cache.version != 1 || cache.build_id != *build) return false;
+    if (!cache.class_headers[0] || !cache.class_headers[1] || cache.class_headers[0] == cache.class_headers[1]) return false;
+
+    const auto fresh = inventory();
+    for (size_t i = 0; i < 4; ++i) {
+        if (!cache.effect_rvas[i]) return false;
+        const uintptr_t addr = load_bias + static_cast<uintptr_t>(cache.effect_rvas[i]);
+        const auto source = source_at(generation, addr);
+        if (!source || source_at(fresh, addr) != source) return false;
+        const bool already = std::ranges::any_of(effect_slots, [&](const EffectSlot &s) {
+            return s.address == addr && s.source == *source && s.native_parameter == i + 1;
+        });
+        if (!already) {
+            uint32_t live = 0;
+            if (!nhk::safe_read(addr, std::as_writable_bytes(std::span(&live, 1))) || live != cache.effect_orig[i])
+                return false;
+        }
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        if (!(cache.gate_mask & (1U << i))) continue;
+        const uintptr_t addr = load_bias + static_cast<uintptr_t>(cache.gate_rvas[i]);
+        const auto source = source_at(generation, addr);
+        if (!source || source_at(fresh, addr) != source) return false;
+        const bool already = std::ranges::any_of(native_gates, [&](const NativeGate &g) {
+            return !g.multi_split && g.address == addr && g.source == *source;
+        });
+        if (!already) {
+            uint32_t live = 0;
+            if (!nhk::safe_read(addr, std::as_writable_bytes(std::span(&live, 1))) || live != cache.gate_orig[i])
+                return false;
+        }
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        if (!(cache.gate_mask & (1U << i))) continue;
+        const uintptr_t addr = load_bias + static_cast<uintptr_t>(cache.gate_rvas[i]);
+        const auto source = source_at(generation, addr);
+        if (!source) continue;
+        if (std::ranges::any_of(native_gates, [&](const NativeGate &g) {
+            return !g.multi_split && g.address == addr && g.source == *source;
+        })) continue;
+        native_gates.push_back({addr, *source, cache.gate_orig[i], cache.gate_repl[i]});
+        write_native_gate(native_gates.back(), settings.native_dock_enabled);
+    }
+    bool all_ok = true;
+    for (size_t i = 0; i < 4; ++i) {
+        const uintptr_t addr = load_bias + static_cast<uintptr_t>(cache.effect_rvas[i]);
+        const auto source = source_at(generation, addr);
+        if (!source) { all_ok = false; continue; }
+        if (std::ranges::any_of(effect_slots, [&](const EffectSlot &s) {
+            return s.address == addr && s.source == *source;
+        })) continue;
+        if (effect_slots.size() >= 64) { all_ok = false; continue; }
+        auto slot = make_effect(addr, *source, cache.effect_orig[i], 0, 0, false, false, static_cast<unsigned>(i + 1));
+        if (!slot) { all_ok = false; continue; }
+        slot->class_headers = cache.class_headers;
+        publish_effect(*slot, settings);
+        if (source_at(inventory(), addr) != source) { all_ok = false; continue; }
+        effect_slots.push_back(*slot);
+        if (!write_effect(*slot, settings.native_dock_enabled)) all_ok = false;
+    }
+    if (all_ok) {
+        __android_log_print(ANDROID_LOG_INFO, kTag, "Native Dock fast-loaded from RVA cache");
+    }
+    return all_ok;
+}
+
+void save_native_dock_cache(const std::vector<nhk::ExecutableMapping> &generation,
+        const std::array<uint64_t, 2> &class_headers,
+        const std::array<uintptr_t, 4> &effect_addrs,
+        const std::array<uint32_t, 4> &effect_orig,
+        const std::array<uintptr_t, 6> &gate_addrs,
+        const std::array<uint32_t, 6> &gate_orig,
+        const std::array<uint32_t, 6> &gate_repl,
+        uint32_t gate_mask) {
+    uintptr_t load_bias = 0;
+    const auto build = read_generation_build_id(generation, load_bias);
+    if (!build) return;
+    DockRvaCache cache{};
+    cache.build_id = *build;
+    cache.class_headers = class_headers;
+    for (size_t i = 0; i < 4; ++i) {
+        if (effect_addrs[i] < load_bias) return;
+        cache.effect_rvas[i] = static_cast<uint64_t>(effect_addrs[i] - load_bias);
+        cache.effect_orig[i] = effect_orig[i];
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        if (!(gate_mask & (1U << i))) continue;
+        if (gate_addrs[i] < load_bias) continue;
+        cache.gate_rvas[i] = static_cast<uint64_t>(gate_addrs[i] - load_bias);
+        cache.gate_orig[i] = gate_orig[i];
+        cache.gate_repl[i] = gate_repl[i];
+        cache.gate_mask |= (1U << i);
+    }
+    const std::string target = dock_cache_path();
+    const std::string tmp = target + ".tmp";
+    if (FILE *fp = std::fopen(tmp.c_str(), "wb")) {
+        const bool written = std::fwrite(&cache, 1, sizeof(cache), fp) == sizeof(cache);
+        std::fclose(fp);
+        if (written) std::rename(tmp.c_str(), target.c_str());
+        else std::remove(tmp.c_str());
+    }
+}
+
 void update_effects(const std::vector<nhk::ExecutableMapping> &mappings,
         const folder_spacing::MaterialSettings &settings,
         const folder_spacing::MultiSplitSettings &multi_split, unsigned tick) {
@@ -788,9 +979,14 @@ void update_effects(const std::vector<nhk::ExecutableMapping> &mappings,
             return source_at(generation,s.address)==s.source;
         }) != home_full_glass::kFields.size();
         const bool need_dock = !miss.dock && settings.dock_enabled && known(true) != 1;
-        const bool need_native = !miss.native && settings.native_dock_enabled && std::ranges::count_if(effect_slots, [&](const EffectSlot &s) {
+        bool need_native = !miss.native && settings.native_dock_enabled && std::ranges::count_if(effect_slots, [&](const EffectSlot &s) {
             return s.native_parameter != 0 && source_at(generation,s.address) == s.source;
         }) != 4;
+        if (need_native && try_install_native_dock_from_cache(generation, settings)) {
+            need_native = std::ranges::count_if(effect_slots, [&](const EffectSlot &s) {
+                return s.native_parameter != 0 && source_at(generation, s.address) == s.source;
+            }) != 4;
+        }
         if (!need_glass && !need_dock && !need_native && !need_full) continue;
         std::vector<uintptr_t> glass;
         struct DockOffset { uintptr_t address; std::span<const uint32_t> shape; size_t index; };
@@ -1025,13 +1221,48 @@ void update_effects(const std::vector<nhk::ExecutableMapping> &mappings,
                 if (write_effect(*slot,true)) __android_log_print(ANDROID_LOG_INFO, kTag,
                     "Native Dock role=%u installed at %p", role, reinterpret_cast<void *>(addr));
             };
+            const uintptr_t pad_addr = dock_sites.release8_01_03_1383
+                ? family.padding.offset + 8 * 4 : family.padding.offset + 9 * 4;
+            const uint32_t pad_orig = dock_sites.release8_01_03_1383
+                ? home_native_dock::kRelease8_01_03_1383PaddingShape[8] : padding_shape[9];
             add_native(stub,old[0],1);
             add_native(family.glass.offset+22*4,glass_shape[22],2);
             add_native(family.advanced.offset+28*4,advanced_shape[28],3);
-            if (dock_sites.release8_01_03_1383)
-                add_native(family.padding.offset + 8*4, home_native_dock::kRelease8_01_03_1383PaddingShape[8], 4);
-            else
-                add_native(family.padding.offset + 9*4, padding_shape[9], 4);
+            add_native(pad_addr, pad_orig, 4);
+            {
+                std::array<uintptr_t, 6> g_addrs{
+                    capability + 8,
+                    dock_sites.support.offset + 8,
+                    bg.offset,
+                    dock_sites.layout.offset,
+                    dock_sites.offset.offset,
+                    dock_sites.position.offset};
+                std::array<uint32_t, 6> g_orig{
+                    gate_shape[2],
+                    home_native_dock::kNewerSupportShape[2],
+                    0x37200101, 0x37200220, 0x37200160, 0x372000a0};
+                std::array<uint32_t, 6> g_repl{
+                    0xd503201f, 0x14000001, 0x14000008,
+                    home_native_dock::kNoLabelFallthrough,
+                    home_native_dock::kNoLabelFallthrough,
+                    home_native_dock::kNoLabelFallthrough};
+                uint32_t g_mask = 0;
+                for (size_t gi = 0; gi < 6; ++gi) {
+                    const auto src_g = source_at(generation, g_addrs[gi]);
+                    if (src_g && std::ranges::any_of(native_gates, [&](const NativeGate &g) {
+                        return !g.multi_split && g.address == g_addrs[gi] && g.source == *src_g;
+                    })) g_mask |= (1U << gi);
+                }
+                const bool have_all_4 = std::ranges::count_if(effect_slots, [&](const EffectSlot &s) {
+                    return s.native_parameter >= 1 && s.native_parameter <= 4 && source_at(generation, s.address) == s.source;
+                }) == 4;
+                if (have_all_4) {
+                    save_native_dock_cache(generation, {*ah, *bh},
+                        {stub, family.glass.offset + 22 * 4, family.advanced.offset + 28 * 4, pad_addr},
+                        {old[0], glass_shape[22], advanced_shape[28], pad_orig},
+                        g_addrs, g_orig, g_repl, g_mask);
+                }
+            }
         }
     }
 }
@@ -1087,8 +1318,15 @@ void *worker(void *) {
                 __android_log_print(ANDROID_LOG_WARN, kTag,
                     "Folder resolver pending: mappings=%zu value=%d", mappings.size(), settings.value);
             update_widgets(mappings, snapshot.widgets, tick);
-            update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
-            update_effects(mappings, material, snapshot.multi_split, tick);
+            const bool native_dock_pending = material.native_dock_enabled &&
+                std::ranges::count_if(effect_slots, [](const EffectSlot &s) { return s.native_parameter != 0; }) < 4;
+            if (native_dock_pending) {
+                update_effects(mappings, material, snapshot.multi_split, tick);
+                update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
+            } else {
+                update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
+                update_effects(mappings, material, snapshot.multi_split, tick);
+            }
         }
         const auto requested = snapshot.menu.color_mode;
         const auto applied = shortcut_color_mode.load(std::memory_order_acquire);
