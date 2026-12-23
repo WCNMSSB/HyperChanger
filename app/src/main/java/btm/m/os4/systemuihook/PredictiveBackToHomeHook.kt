@@ -1210,11 +1210,19 @@ internal object PredictiveBackToHomeHook {
                 if (finished) return
                 finished = true
                 val scToReset = closingLeash
+                val holdScale = lastScale
+                val holdX = lastPosX
+                val holdY = lastPosY
+                val holdCorner = lastCorner
                 if (scToReset != null && scToReset.isValid) {
-                    // Always reset the real Task SurfaceControl back to identity (1f, 0f, 0f, 0f, 1f)
-                    // before handing off so com.miui.home's SFAnimation does NOT compound a second
-                    // handoff scale/offset on top of the predictive back transform (double-shrink).
-                    applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
+                    if (triggerBack) {
+                        // Hold the release pose during the ~55ms IPC gap until com.miui.home starts
+                        // its SFAnimation (avoids the 2-frame fullscreen flash seen in v2), then
+                        // reset the real Task SurfaceControl to identity so scale does not compound.
+                        applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
+                    } else {
+                        applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
+                    }
                 }
                 val cb = finishedCallback
                 val token = prepareOpenToken
@@ -1250,6 +1258,13 @@ internal object PredictiveBackToHomeHook {
                 api.restoreHomeActivityAfterBack(controller, wakeToRestore, triggerBack)
                 if (triggerBack) {
                     runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
+                    if (scToReset != null && scToReset.isValid) {
+                        animHandler.postDelayed({
+                            if (scToReset.isValid) {
+                                applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
+                            }
+                        }, 55L)
+                    }
                 }
                 notifyFinishedLocked(triggerBack, cb, token)
 

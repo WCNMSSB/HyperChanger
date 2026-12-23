@@ -82,6 +82,7 @@ namespace {
 constexpr char kTag[] = "HyperChangerFolder";
 constexpr size_t kMaxSlots = 32;
 std::atomic_bool started{false};
+std::atomic<int> dock_cache_status{-1};
 struct Slot {
     uintptr_t address;
     nhk::CodeSource source;
@@ -651,7 +652,7 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
         std::snprintf(
             status,
             sizeof(status),
-            "vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d err=%d\n",
+            "v=6 vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d err=%d dcache=%d\n",
             viewport,
             resolved ? 1 : 0,
             static_cast<int>(abi),
@@ -662,7 +663,8 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
             ok_div ? 1 : 0,
             ok_wrap ? 1 : 0,
             enabled ? 1 : 0,
-            last_install_err);
+            last_install_err,
+            dock_cache_status.load(std::memory_order_acquire));
         if (std::strcmp(status, last_edge_status) != 0) {
             std::strncpy(last_edge_status, status, sizeof(last_edge_status) - 1);
             last_edge_status[sizeof(last_edge_status) - 1] = '\0';
@@ -905,6 +907,7 @@ bool try_install_native_dock_from_cache(
         effect_slots.push_back(*slot);
         if (!write_effect(*slot, settings.native_dock_enabled)) all_ok = false;
     }
+    dock_cache_status.store(all_ok ? 1 : 0, std::memory_order_release);
     if (all_ok) {
         __android_log_print(ANDROID_LOG_INFO, kTag, "Native Dock fast-loaded from RVA cache");
     }
