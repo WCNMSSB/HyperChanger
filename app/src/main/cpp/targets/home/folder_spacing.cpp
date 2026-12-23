@@ -491,6 +491,21 @@ const AppearanceMap *appearance_map(const std::vector<nhk::ExecutableMapping> &m
                 if (word == gate.replacement) word = gate.original;
             }
         }
+        for (const auto &slot : effect_slots) {
+            if (map.source_at(slot.address, 4) != slot.source) continue;
+            auto &word = code[(slot.address - map.begin) / 4];
+            if (word == slot.branch) word = slot.original;
+        }
+        for (const auto &slot : full_glass_slots) {
+            if (map.source_at(slot.address, 4) != slot.source) continue;
+            auto &word = code[(slot.address - map.begin) / 4];
+            if (word == slot.branch) word = slot.original;
+        }
+        for (const auto &slot : slots) {
+            if (map.source_at(slot.address, 4) != slot.source) continue;
+            auto &word = code[(slot.address - map.begin) / 4];
+            if (word == slot.branch) word = folder_spacing::kReturnStart;
+        }
         found.sites.scan(code, map.begin, false);
         home_compatibility::scan_shortcut_scene(code, [&](size_t i) {
             found.scene.add(map.begin + (i + home_compatibility::kShortcutSceneGate) * 4);
