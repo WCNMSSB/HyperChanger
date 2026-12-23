@@ -1054,10 +1054,38 @@ internal object PredictiveBackToHomeHook {
 
         private fun onBackInvoked() {
             logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true}")
-            // Publish the current shrunk window rect so com.miui.home's startSFAnimation
-            // begins its native 120Hz close-to-icon spring from this exact predictive-back pose.
+            // Publish the shrunk pose for com.miui.home if it runs startSFAnimation,
+            // AND settle smoothly from the current drag pose ourselves instead of snapping
+            // back to fullscreen (HyperOS 4 does not reliably invoke startSFAnimation on
+            // predictive back-to-home commits).
             writeHandoffForHome()
-            complete(triggerBack = true)
+            val hasLeash = synchronized(lock) { !finished && closingLeash?.isValid == true }
+            if (!hasLeash) {
+                complete(triggerBack = true)
+                return
+            }
+            val startScale = lastScale.coerceIn(0.65f, 1f)
+            val startX = lastPosX
+            val startY = lastPosY
+            val startCorner = lastCorner
+            val endScale = (startScale * 0.80f).coerceAtLeast(0.64f)
+            val dir = if (lastSwipeEdge == 0) 1f else -1f
+            val targetX = (boundsWidth - boundsWidth * endScale) * 0.5f + dir * boundsWidth * 0.055f
+            val targetY = (boundsHeight - boundsHeight * endScale) * 0.5f + boundsHeight * 0.03f
+            animateSettlement(
+                durationMs = 175L,
+                triggerBack = true,
+                fromScale = startScale,
+                toScale = endScale,
+                fromX = startX,
+                toX = targetX,
+                fromY = startY,
+                toY = targetY,
+                fromCorner = startCorner,
+                toCorner = max(startCorner, 88f),
+                fromAlpha = 1f,
+                toAlpha = 0f,
+            )
         }
 
         private fun applyProgressLocked(rawProgress: Float, touchY: Float, swipeEdge: Int) {
@@ -1100,7 +1128,7 @@ internal object PredictiveBackToHomeHook {
                 SurfaceControl.Transaction().use { tx ->
                     val oSc = openingLeash
                     val wps = wpSurfaces
-                    val blurPx = ((1f - scale) / 0.16f).coerceIn(0f, 1f).let { (it * 24f).toInt() }
+                    val blurPx = ((1f - scale) / 0.16f).coerceIn(0f, 1f).let { (it * 72f).toInt() }
                     for (i in wps.indices) {
                         val wSc = wps[i]
                         if (wSc.isValid) {
@@ -1108,6 +1136,9 @@ internal object PredictiveBackToHomeHook {
                             tx.setAlpha(wSc, 1f)
                             runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, blurPx) }
                         }
+                    }
+                    if (oSc != null && oSc.isValid) {
+                        runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, oSc, blurPx) }
                     }
                     val homes = homeSurfaces
                     for (i in homes.indices) {
@@ -1207,7 +1238,11 @@ internal object PredictiveBackToHomeHook {
                 finished = true
                 val scToReset = closingLeash
                 if (scToReset != null && scToReset.isValid) {
-                    applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
+                    if (triggerBack) {
+                        applyTransform(scToReset, lastScale, lastPosX, lastPosY, lastCorner, 0f)
+                    } else {
+                        applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
+                    }
                 }
                 val cb = finishedCallback
                 val token = prepareOpenToken
@@ -1223,6 +1258,7 @@ internal object PredictiveBackToHomeHook {
                                 api.txSetMatrixMethod.invoke(tx, oToReset, 1f, 0f, 0f, 1f)
                             }
                             tx.setPosition(oToReset, 0f, 0f)
+                            runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, oToReset, 0) }
                             for (wSc in wpSurfaces) {
                                 if (wSc.isValid) {
                                     runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, 0) }
@@ -1270,6 +1306,7 @@ internal object PredictiveBackToHomeHook {
                                 api.txSetMatrixMethod.invoke(tx, oToReset, 1f, 0f, 0f, 1f)
                             }
                             tx.setPosition(oToReset, 0f, 0f)
+                            runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, oToReset, 0) }
                             for (wSc in wpSurfaces) {
                                 if (wSc.isValid) {
                                     runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, 0) }
