@@ -806,10 +806,10 @@ void apply_tilt_3d_frame(void *tx_buf, const ActiveAnim &a, float p, float t_sec
 
     // On open: blend spring + time (0.45/0.55) so 3D tilt stays visible as the window expands.
     // On exit: track spring progress cleanly so tilt finishes smoothly as the window lands.
-    const float hold_dur = std::clamp(response_sec * (a.is_open ? 1.20f : 0.90f), 0.22f, 0.54f);
+    const float hold_dur = std::clamp(response_sec * (a.is_open ? 0.95f : 0.90f), 0.22f, 0.46f);
     const float t_norm = std::clamp(t_sec / hold_dur, 0.0f, 1.0f);
     const float u = a.is_open
-        ? std::clamp(0.45f * clamped_p + 0.55f * t_norm, 0.0f, 1.0f)
+        ? std::clamp(0.35f * clamped_p + 0.65f * t_norm, 0.0f, 1.0f)
         : std::clamp(0.75f * clamped_p + 0.25f * t_norm, 0.0f, 1.0f);
 
     const float raw_env = std::clamp(std::sin(kPi * std::pow(u, a.curve.tilt_power)), 0.0f, 1.0f);
@@ -828,7 +828,9 @@ void apply_tilt_3d_frame(void *tx_buf, const ActiveAnim &a, float p, float t_sec
     const float cur_w = std::max(40.0f, a.params.width.start + (a.params.width.end - a.params.width.start) * clamped_p);
     const float cur_h = std::max(40.0f, a.params.height.start + (a.params.height.end - a.params.height.start) * clamped_p);
     const float h_frac = cur_h / std::max(a.full_h, 1.0f);
-    const float size_fade = std::clamp((h_frac - 0.22f) / 0.18f, 0.0f, 1.0f);
+    const float fade_start = a.is_open ? 0.12f : 0.20f;
+    const float fade_span = a.is_open ? 0.14f : 0.16f;
+    const float size_fade = std::clamp((h_frac - fade_start) / fade_span, 0.0f, 1.0f);
     envelope *= size_fade * size_fade * (3.0f - 2.0f * size_fade);
 
     if (envelope <= 0.0005f) {
@@ -840,8 +842,8 @@ void apply_tilt_3d_frame(void *tx_buf, const ActiveAnim &a, float p, float t_sec
     const float dir = a.is_open ? 1.0f : -1.0f;
     // Cap effective angles and keep screen_depth >= 1.05 * display_h (~2780px) so even a 4x
     // transient scaleY lag between worker and SurfaceFlinger stays strictly w' > 0.30 (zero spikes).
-    const float eff_x = std::min(a.curve.tilt_max_rad * 1.25f, 0.36f);
-    const float eff_y = std::min(a.curve.tilt_max_rad * 1.05f, 0.30f);
+    const float eff_x = std::min(a.curve.tilt_max_rad * 1.25f, 0.30f);
+    const float eff_y = std::min(a.curve.tilt_max_rad * 1.05f, 0.25f);
     const float rot_x = -dir * a.norm_y * envelope * eff_x;
     const float rot_y = dir * a.norm_x * envelope * eff_y;
 
@@ -925,7 +927,7 @@ void *anim_worker_thread(void *) {
                 const float p = eval_spring_curve(t_sec, d, r, v);
                 const float p_next = eval_spring_curve(t_sec + 0.008f, d, r, v);
                 const float effective_max_dur = std::max(it->curve.max_duration_sec, r * 1.65f);
-                const float hold_dur = std::clamp(r * (it->is_open ? 1.20f : 0.90f), 0.22f, 0.54f);
+                const float hold_dur = std::clamp(r * (it->is_open ? 0.95f : 0.90f), 0.22f, 0.46f);
                 const bool settled = (std::fabs(1.0f - p) < 0.002f && std::fabs(p_next - p) < 0.0012f && t_sec >= hold_dur);
                 const bool done = settled || (t_sec >= effective_max_dur);
                 apply_tilt_3d_frame(tx_buf, *it, done ? 1.0f : p, t_sec, r, done);
@@ -1003,11 +1005,19 @@ void cancel_active_for(void *tx, void *raw_sc, std::atomic<uint64_t> *reason_cou
 void cancel_active_by_anim_id(int anim_id) {
     if (anim_id <= 0) return;
     std::vector<ActiveAnim> removed;
+    const int64_t now = monotonic_ms();
     {
         std::lock_guard<std::mutex> lock(g_anim_mutex);
         auto it = g_active_anims.begin();
         while (it != g_active_anims.end()) {
             if (it->params.anim_id == anim_id) {
+                const int64_t elapsed = now - it->start_ms;
+                // Ignore premature status==0 fired early during OPEN while at peak tilt;
+                // let the worker smoothly finish and flatten the animation instead of snapping flat.
+                if (it->is_open && elapsed < 260) {
+                    ++it;
+                    continue;
+                }
                 removed.push_back(*it);
                 it = g_active_anims.erase(it);
             } else {
@@ -1359,7 +1369,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
     anim.icon_ref_h = (parsed.valid_icon_height > 40.0f)
         ? parsed.valid_icon_height
         : std::min(parsed.height.start, parsed.height.end);
-    anim.screen_depth = std::max(anim.display_h, 2000.0f) * 1.05f;
+    anim.screen_depth = std::max(anim.display_h, 2000.0f) * 0.85f;
 
     const float icon_cx = anim.is_open ? parsed.center_x.start : parsed.center_x.end;
     const float icon_cy = anim.is_open ? parsed.center_y.start : parsed.center_y.end;
@@ -1411,9 +1421,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
 
 void *hooked_adjust_sf_animation(void *tx, const void *sp_sc, const void *sp_params) {
     void *raw_sc = (sp_sc != nullptr) ? *static_cast<void *const *>(sp_sc) : nullptr;
-    if (raw_sc != nullptr) {
-        cancel_active_for(tx, raw_sc, &g_cancel_adjust);
-    }
+    (void)raw_sc;
     const LaunchCurveConfig cfg = read_curve_config();
     if ((cfg.enabled || cfg.icon_no_clip) && sp_params != nullptr) {
         void *raw_params = *static_cast<void *const *>(sp_params);
