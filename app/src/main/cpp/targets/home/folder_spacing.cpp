@@ -1089,17 +1089,10 @@ void *worker(void *) {
 } // namespace
 
 void refresh_home_effects_on_load() {
-    const std::lock_guard lock(observer_mutex);
-    const auto snapshot = read_config();
-    if (snapshot.material.enabled || snapshot.material.dock_enabled || snapshot.material.native_dock_enabled
-        || snapshot.multi_split.enabled || snapshot.widgets
-        || snapshot.appearance.enabled() || snapshot.menu.enabled() || appearance_active()
-            || snapshot.folder_fullscreen_blur != 0 || snapshot.folder_viewport != 0) {
-        const auto mappings = inventory();
-        update_widgets(mappings, snapshot.widgets, 0);
-        update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
-        update_effects(mappings, snapshot.material, snapshot.multi_split, 0);
-    }
+    // Never block com.miui.home's main thread inside dlopen("libapp.so") waiting on
+    // observer_mutex or scanning the 34MB libapp.so image (causes 5s input ANRs).
+    // The hc-folder worker already polls every 2ms during startup and applies all hooks.
+    start_folder_spacing();
 }
 
 void start_folder_spacing() {
