@@ -3189,60 +3189,127 @@ class HyperSystemUiModule : XposedModule() {
     @Volatile private var softGlassThemeClassLoadGuardPrefs: SharedPreferences? = null
     @Volatile private var cornerClassDiscoveryPrefs: SharedPreferences? = null
     @Volatile private var dynamicIslandClassDiscoveryHandler: ((Class<*>) -> Unit)? = null
+    private val probedPluginClassLoaders = Collections.newSetFromMap(WeakHashMap<ClassLoader, Boolean>())
 
-    private fun isUnifiedDiscoveryCandidate(
-        name: String,
-        faceHook: LockscreenFaceUnlockHook,
-    ): Boolean =
-        name.startsWith("miui.systemui.") ||
-            name.startsWith("com.android.systemui.") ||
-            name.startsWith("com.miui.systemui.") ||
-            faceHook.isDiscoveryTarget(name)
+    private fun dispatchDiscoveredSystemUiClass(
+        loadedClass: Class<*>,
+        volumeHook: Os4100MultiAppVolumeHook,
+    ) {
+        val name = loadedClass.name
+        val cornerPrefs = cornerClassDiscoveryPrefs
+        if (cornerPrefs != null) {
+            if (name in CORNER_DISCOVERY_TARGETS) installLoadedCornerRadiusHook(loadedClass, cornerPrefs)
+            if (name in VOLUME_DISCOVERY_TARGETS) installLoadedVolumePanelHook(loadedClass, cornerPrefs)
+        }
+        val softGlassPrefs = softGlassThemeClassLoadGuardPrefs
+        if (softGlassPrefs != null && name == MIUI_THEME_UTILS_CLASS) {
+            installSoftGlassThemePluginClass(loadedClass, softGlassPrefs)
+        }
+        val diHandler = dynamicIslandClassDiscoveryHandler
+        if (diHandler != null) {
+            diHandler(loadedClass)
+        } else if (cornerPrefs != null) {
+            dispatchMultiAppVolumeClass(loadedClass, cornerPrefs, volumeHook)
+        }
+    }
 
-    private fun ensureUnifiedClassDiscoveryHook(preferences: SharedPreferences) {
-        if (unifiedClassDiscoveryHookInstalled) return
+    private fun probeUnifiedDiscoveryTargets(
+        targetLoader: ClassLoader,
+        volumeHook: Os4100MultiAppVolumeHook,
+        deduplicate: Boolean,
+    ) {
+        if (deduplicate) {
+            synchronized(probedPluginClassLoaders) {
+                if (!probedPluginClassLoaders.add(targetLoader)) return
+            }
+        }
+        val targets = buildSet {
+            addAll(CORNER_DISCOVERY_TARGETS)
+            addAll(VOLUME_DISCOVERY_TARGETS)
+            addAll(GLOBAL_ACTION_DISCOVERY_TARGETS)
+            add(MIUI_THEME_UTILS_CLASS)
+            add(DYNAMIC_ISLAND_BACKGROUND_CLASS)
+            add(PLUGIN_NOTIFICATION_SETTINGS_MANAGER_CLASS)
+            add(CONTROL_CENTER_EDIT_BUTTON_CONTROLLER_CLASS)
+            add(CONTROL_CENTER_CONTENT_DISTRIBUTOR_CLASS)
+            add(CONTROL_CENTER_MAIN_PANEL_CONTROLLER_CLASS)
+            add(CONTROL_CENTER_EXPAND_CONTROLLER_CLASS)
+            add(CONTROL_CENTER_HEADER_CONTROLLER_CLASS)
+            add(CONTROL_CENTER_TOUCH_CONTROLLER_CLASS)
+            add(CONTROL_CENTER_EVENT_HANDLER_CLASS)
+        }
+        for (className in targets) {
+            val loaded = runCatching { Class.forName(className, false, targetLoader) }.getOrNull() ?: continue
+            runCatching { dispatchDiscoveredSystemUiClass(loaded, volumeHook) }
+        }
+    }
+
+    private fun ensureUnifiedClassDiscoveryHook(
+        preferences: SharedPreferences,
+        hostLoader: ClassLoader? = null,
+    ) {
+        val volumeHook = os4100MultiAppVolumeHook
+        // Never hook ClassLoader.loadClass(String, boolean): even with an early return,
+        // LSPosed HookBridge wraps every ClassNotFoundException in InvocationTargetException
+        // and calls nativeFillInStackTrace() across every hop during AOD inflation, causing
+        // severe screen-off SystemUI ANRs. Probe once per PluginInstance.loadPlugin instead.
+        if (unifiedClassDiscoveryHookInstalled) {
+            if (hostLoader != null) {
+                runCatching { probeUnifiedDiscoveryTargets(hostLoader, volumeHook, deduplicate = true) }
+            }
+            return
+        }
         synchronized(this) {
-            if (unifiedClassDiscoveryHookInstalled) return
+            if (unifiedClassDiscoveryHookInstalled) {
+                if (hostLoader != null) {
+                    runCatching { probeUnifiedDiscoveryTargets(hostLoader, volumeHook, deduplicate = true) }
+                }
+                return
+            }
+            val baseLoader = hostLoader ?: Thread.currentThread().contextClassLoader
             runCatching {
-                // Resolve delegates before loadClass(String, boolean) can re-enter initialization.
-                val faceHook = lockscreenFaceUnlockHook
-                val volumeHook = os4100MultiAppVolumeHook
-                val loadClassWithResolveMethod = ClassLoader::class.java.getDeclaredMethod(
-                    "loadClass",
-                    String::class.java,
-                    Boolean::class.javaPrimitiveType,
-                ).apply { isAccessible = true }
-                hook(loadClassWithResolveMethod)
-                    .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .setId("unified-systemui-class-discovery")
-                    .intercept { chain ->
-                        val requestedName = if (chain.args.isNotEmpty()) chain.getArg(0) as? String else null
-                        if (requestedName == null || !isUnifiedDiscoveryCandidate(requestedName, faceHook)) {
-                            return@intercept chain.proceed()
+                val pluginClass = (baseLoader?.let { loader ->
+                    runCatching {
+                        Class.forName("com.android.systemui.shared.plugins.PluginInstance", false, loader)
+                    }.getOrNull()
+                }) ?: runCatching {
+                    Class.forName("com.android.systemui.shared.plugins.PluginInstance")
+                }.getOrNull()
+                if (baseLoader != null) {
+                    probeUnifiedDiscoveryTargets(baseLoader, volumeHook, deduplicate = true)
+                }
+                if (pluginClass != null) {
+                    hookDeoptimized(pluginClass.getDeclaredMethod("loadPlugin"))
+                        .setExceptionMode(ExceptionMode.PROTECTIVE)
+                        .setId("unified-systemui-plugin-discovery")
+                        .intercept { chain ->
+                            val result = chain.proceed()
+                            runCatching {
+                                val instance = chain.thisObject
+                                val pluginLoader = pluginClass.getMethod("getPlugin")
+                                    .invoke(instance)?.javaClass?.classLoader
+                                if (pluginLoader != null) {
+                                    probeUnifiedDiscoveryTargets(pluginLoader, volumeHook, deduplicate = true)
+                                }
+                            }
+                            result
                         }
-                        val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                        val name = loadedClass.name
-                        val cornerPrefs = cornerClassDiscoveryPrefs
-                        if (cornerPrefs != null) {
-                            if (name in CORNER_DISCOVERY_TARGETS) installLoadedCornerRadiusHook(loadedClass, cornerPrefs)
-                            if (name in VOLUME_DISCOVERY_TARGETS) installLoadedVolumePanelHook(loadedClass, cornerPrefs)
-                        }
-                        val softGlassPrefs = softGlassThemeClassLoadGuardPrefs
-                        if (softGlassPrefs != null && name == MIUI_THEME_UTILS_CLASS) {
-                            installSoftGlassThemePluginClass(loadedClass, softGlassPrefs)
-                        }
-                        val diHandler = dynamicIslandClassDiscoveryHandler
-                        if (diHandler != null) {
-                            diHandler(loadedClass)
-                        } else if (cornerPrefs != null) {
-                            dispatchMultiAppVolumeClass(loadedClass, cornerPrefs, volumeHook)
-                        }
-                        loadedClass
-                    }
+                }
                 unifiedClassDiscoveryHookInstalled = true
-                btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Installed unified SystemUI class discovery hook")
+                btm.m.os4.systemuihook.HookModuleLogger.log(
+                    this,
+                    Log.INFO,
+                    TAG,
+                    "Installed zero-overhead unified SystemUI plugin discovery hook (pluginInstance=${pluginClass != null})",
+                )
             }.onFailure { error ->
-                btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.ERROR, TAG, "Could not install unified SystemUI class discovery hook", error)
+                btm.m.os4.systemuihook.HookModuleLogger.log(
+                    this,
+                    Log.ERROR,
+                    TAG,
+                    "Could not install unified SystemUI plugin discovery hook",
+                    error,
+                )
             }
         }
     }
@@ -4065,7 +4132,7 @@ class HyperSystemUiModule : XposedModule() {
                 }
             }
             dynamicIslandClassDiscoveryHandler = ::handleLoadedClass
-            ensureUnifiedClassDiscoveryHook(preferences)
+            ensureUnifiedClassDiscoveryHook(preferences, systemUiClassLoader)
             // The plugin may have loaded before SystemUI delivered its package callback.
             runCatching { systemUiClassLoader.loadClass(CONTROL_CENTER_EDIT_BUTTON_CONTROLLER_CLASS) }
                 .getOrNull()
