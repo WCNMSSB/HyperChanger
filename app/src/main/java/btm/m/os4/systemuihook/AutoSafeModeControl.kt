@@ -37,17 +37,13 @@ internal object AutoSafeModeControl {
     }.getOrDefault(-1 to "")
 
     fun readState(): AutoSafeModeState {
-        val (code, out) = runSu(
-            """
-            s=0; h=0; o=0;
-            [ -f $SYS_FLAG ] && s=1;
-            for f in /data/system/hc_auto_safe_*; do [ -f "\$f" ] && s=1; done;
-            for f in /data/user/*/com.miui.home/files/hc_home_auto_safe /data/user_de/*/com.miui.home/files/hc_home_auto_safe; do [ -f "\$f" ] && h=1; done;
-            for f in /data/user/*/*/files/hc_auto_safe* /data/user_de/*/*/files/hc_auto_safe*; do [ -f "\$f" ] && o=1; done;
-            echo "\$s:\$h:\$o"
-            """.trimIndent().replace("
-", " ")
-        )
+        val cmd = "s=0; h=0; o=0; " +
+            "[ -f $SYS_FLAG ] && s=1; " +
+            "for f in /data/system/hc_auto_safe_*; do [ -f \"\$f\" ] && s=1; done; " +
+            "for f in /data/user/*/com.miui.home/files/hc_home_auto_safe /data/user_de/*/com.miui.home/files/hc_home_auto_safe; do [ -f \"\$f\" ] && h=1; done; " +
+            "for f in /data/user/*/*/files/hc_auto_safe* /data/user_de/*/*/files/hc_auto_safe*; do [ -f \"\$f\" ] && o=1; done; " +
+            "echo \"\$s:\$h:\$o\""
+        val (code, out) = runSu(cmd)
         if (code != 0) return AutoSafeModeState()
         val parts = out.lineSequence().lastOrNull().orEmpty().trim().split(":")
         return AutoSafeModeState(

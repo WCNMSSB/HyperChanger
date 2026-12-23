@@ -62,7 +62,7 @@ internal object CrashLoopGuard {
             var count = 0
             var lastSec = 0L
             if (guardFile.isFile) {
-                val parts = guardFile.readText().trim().split(Regex("\s+"))
+                val parts = guardFile.readText().trim().split(Regex("\\s+"))
                 if (parts.size == 2) {
                     count = parts[0].toIntOrNull() ?: 0
                     lastSec = parts[1].toLongOrNull() ?: 0L
