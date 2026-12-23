@@ -231,6 +231,7 @@ class HyperSystemUiModule : XposedModule() {
 
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
         if (!HookModuleSafety.enter(this, "system")) return
+        runCatching { KeySafeModeGuard.install(this, param.classLoader) }
         // system_server never goes through onPackageLoaded, so its hooks have to be installed here.
         runCatching {
             installFrameworkHooks(param.classLoader, getRemotePreferences(REMOTE_PREFERENCE_GROUP))

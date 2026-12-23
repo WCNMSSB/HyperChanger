@@ -17,7 +17,16 @@ inline unsigned hc_native_flags() {
     std::fclose(file);
     return value >= '0' && value <= '7' ? static_cast<unsigned>(value - '0') : 0;
 }
-inline bool hc_native_features_allowed() { return (hc_native_flags() & 1U) == 0; }
+inline bool hc_home_auto_safe_active() {
+    char path[128];
+    std::snprintf(path, sizeof(path), "/data/user/%u/com.miui.home/files/hc_home_auto_safe",
+                  static_cast<unsigned>(getuid() / 100000));
+    if (access(path, F_OK) == 0) return true;
+    return access("/data/system/hc_auto_safe_system", F_OK) == 0;
+}
+inline bool hc_native_features_allowed() {
+    return (hc_native_flags() & 1U) == 0 && !hc_home_auto_safe_active();
+}
 inline int hc_native_log(int priority, const char *tag, const char *format, ...) {
     const auto flags = hc_native_flags();
     if ((flags & 2U) != 0 || (priority < ANDROID_LOG_INFO && (flags & 4U) == 0)) return 0;

@@ -38,6 +38,8 @@ internal fun ModuleSafetyPage(
     var clearDialog by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
+    var autoSafeState by remember { mutableStateOf(AutoSafeModeState()) }
+    var autoDisabledMasterOnce by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val exporter = rememberModuleLogExporter()
     val nativeFailure = tr("safetyNativeFailed", "设置已保存，但桌面原生配置同步失败。请授予超级用户权限后重试，确认成功后再重启设备。")
@@ -64,6 +66,12 @@ internal fun ModuleSafetyPage(
         service?.let {
             if (runCatching { store.syncRemote(it) }.isFailure) status = syncFailure
             settings = store.settings
+        }
+        autoSafeState = withContext(Dispatchers.IO) { AutoSafeModeControl.readState() }
+        if (autoSafeState.anyActive && settings.enabled && !autoDisabledMasterOnce) {
+            autoDisabledMasterOnce = true
+            update { it.copy(enabled = false) }
+            status = tr("safetyAutoSafeDisabledMaster", "检测到已触发安全模式，已自动关闭模块总开关")
         }
     }
 
@@ -97,6 +105,29 @@ internal fun ModuleSafetyPage(
                             enabled = !busy,
                             onCheckedChange = { value ->
                                 if (value) sectionsDialog = true else update { it.copy(partialSafe = false) }
+                            }
+                        )
+                        SwitchPreference(
+                            title = tr("safetyAutoSafeMode", "全局安全模式（自动/按键）"),
+                            summary = autoSafeState.summary(),
+                            checked = autoSafeState.anyActive,
+                            enabled = !busy,
+                            onCheckedChange = { value ->
+                                busy = true
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) { AutoSafeModeControl.setEnabled(value) }
+                                    autoSafeState = withContext(Dispatchers.IO) { AutoSafeModeControl.readState() }
+                                    if (ok && value && settings.enabled) {
+                                        autoDisabledMasterOnce = true
+                                        update { it.copy(enabled = false) }
+                                    }
+                                    status = when {
+                                        !ok -> tr("safetyAutoSafeRootFail", "需要超级用户权限才能切换全局安全模式")
+                                        value -> tr("safetyAutoSafeOn", "已开启全局安全模式并关闭模块总开关，重启后生效")
+                                        else -> tr("safetyAutoSafeOff", "已删除全局、桌面及其他作用域的安全模式与崩溃保护文件；如需要可重新开启模块总开关并重启")
+                                    }
+                                    busy = false
+                                }
                             }
                         )
                         if (settings.partialSafe) {
