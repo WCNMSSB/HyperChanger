@@ -102,6 +102,14 @@ std::atomic<int> g_last_env_x1000{0};
 std::atomic<int> g_last_sy_x1000{0};
 std::atomic<int> g_last_anim_type{-1};
 std::atomic<int> g_last_is_open{-1};
+std::atomic<uint64_t> g_open_nz{0};
+std::atomic<uint64_t> g_close_nz{0};
+std::atomic<int> g_open_peak_rx_mrad{0};
+std::atomic<int> g_open_peak_ry_mrad{0};
+std::atomic<int> g_close_peak_rx_mrad{0};
+std::atomic<int> g_close_peak_ry_mrad{0};
+std::atomic<int> g_open_last_depth{0};
+std::atomic<int> g_close_last_depth{0};
 std::atomic<float> g_display_w{0.0f};
 std::atomic<float> g_display_h{0.0f};
 LaunchCurveConfig g_cfg{};
@@ -352,7 +360,8 @@ void write_status_file(const char *state) {
         fp,
         "%s start=%llu hw=%llu tilt=%llu noclip=%llu frames=%llu nz=%llu zenv=%llu "
         "c_st0=%llu c_adj=%llu c_stop=%llu c_new=%llu tx_rc=%d st=%d type=%d open=%d "
-        "rx=%.4f ry=%.4f env=%.3f sy=%.3f depth=%d\n",
+        "rx=%.4f ry=%.4f env=%.3f sy=%.3f depth=%d "
+        "o_nz=%llu o_prx=%.3f o_pry=%.3f o_d=%d c_nz=%llu c_prx=%.3f c_pry=%.3f c_d=%d\n",
         state,
         static_cast<unsigned long long>(g_start_calls.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_hw_rewrites.load(std::memory_order_relaxed)),
@@ -373,7 +382,15 @@ void write_status_file(const char *state) {
         static_cast<float>(g_last_ry_mrad.load(std::memory_order_relaxed)) / 1000.0f,
         static_cast<float>(g_last_env_x1000.load(std::memory_order_relaxed)) / 1000.0f,
         static_cast<float>(g_last_sy_x1000.load(std::memory_order_relaxed)) / 1000.0f,
-        g_last_depth.load(std::memory_order_relaxed));
+        g_last_depth.load(std::memory_order_relaxed),
+        static_cast<unsigned long long>(g_open_nz.load(std::memory_order_relaxed)),
+        static_cast<float>(g_open_peak_rx_mrad.load(std::memory_order_relaxed)) / 1000.0f,
+        static_cast<float>(g_open_peak_ry_mrad.load(std::memory_order_relaxed)) / 1000.0f,
+        g_open_last_depth.load(std::memory_order_relaxed),
+        static_cast<unsigned long long>(g_close_nz.load(std::memory_order_relaxed)),
+        static_cast<float>(g_close_peak_rx_mrad.load(std::memory_order_relaxed)) / 1000.0f,
+        static_cast<float>(g_close_peak_ry_mrad.load(std::memory_order_relaxed)) / 1000.0f,
+        g_close_last_depth.load(std::memory_order_relaxed));
     std::fclose(fp);
 }
 
@@ -856,6 +873,24 @@ void apply_tilt_3d_frame(void *tx_buf, const ActiveAnim &a, float p, float t_sec
     g_last_depth.store(static_cast<int>(dyn_space_depth), std::memory_order_relaxed);
     g_last_anim_type.store(a.params.anim_type, std::memory_order_relaxed);
     g_last_is_open.store(a.is_open ? 1 : 0, std::memory_order_relaxed);
+    const int rx_m = static_cast<int>(rot_x * 1000.0f);
+    const int ry_m = static_cast<int>(rot_y * 1000.0f);
+    const int d_i = static_cast<int>(dyn_space_depth);
+    if (a.is_open) {
+        g_open_nz.fetch_add(1, std::memory_order_relaxed);
+        g_open_last_depth.store(d_i, std::memory_order_relaxed);
+        int cur = g_open_peak_rx_mrad.load(std::memory_order_relaxed);
+        if (std::abs(rx_m) > std::abs(cur)) g_open_peak_rx_mrad.store(rx_m, std::memory_order_relaxed);
+        cur = g_open_peak_ry_mrad.load(std::memory_order_relaxed);
+        if (std::abs(ry_m) > std::abs(cur)) g_open_peak_ry_mrad.store(ry_m, std::memory_order_relaxed);
+    } else {
+        g_close_nz.fetch_add(1, std::memory_order_relaxed);
+        g_close_last_depth.store(d_i, std::memory_order_relaxed);
+        int cur = g_close_peak_rx_mrad.load(std::memory_order_relaxed);
+        if (std::abs(rx_m) > std::abs(cur)) g_close_peak_rx_mrad.store(rx_m, std::memory_order_relaxed);
+        cur = g_close_peak_ry_mrad.load(std::memory_order_relaxed);
+        if (std::abs(ry_m) > std::abs(cur)) g_close_peak_ry_mrad.store(ry_m, std::memory_order_relaxed);
+    }
 
     void *sp_sc_storage = a.raw_sc;
     g_tx_set_surface_rotation(
