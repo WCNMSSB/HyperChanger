@@ -573,14 +573,42 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
             newer ? shortcut_static_338 : shortcut_static, "shortcut_static"),
         std::memory_order_release);
     if (viewport) {
-        const bool enabled = sites.edges(abi) == MatchStatus::unique &&
-            apply(folder_edge_blur_gates, Endpoints, folder_edge_blur_endpoints, "Folder gradient endpoints") &&
+        const bool edges_ok = sites.edges(abi) == MatchStatus::unique;
+        const bool ok_ep = edges_ok &&
+            apply(folder_edge_blur_gates, Endpoints, folder_edge_blur_endpoints, "Folder gradient endpoints");
+        const bool ok_div = ok_ep &&
             apply(folder_edge_blur_gates, Divider, release8_01_03_1383 ? folder_edge_blur_divider_8_01_03_1383 :
-                newer ? folder_edge_blur_divider_338 : folder_edge_blur_divider, "Folder grid divider") &&
+                newer ? folder_edge_blur_divider_338 : folder_edge_blur_divider, "Folder grid divider");
+        const bool ok_wrap = ok_div &&
             apply(folder_edge_blur_gates, Wrap, release8_01_03_1383 ? folder_edge_blur_wrap_8_01_03_1383 :
                 newer ? folder_edge_blur_wrap_338 : folder_edge_blur_wrap, "Folder gradient viewport");
+        const bool enabled = ok_wrap;
         folder_edge_continuations[0].store(enabled ? sites[Divider].offset + 4 : 0, std::memory_order_release);
         folder_edge_continuations[1].store(enabled ? sites[Wrap].offset + 4 : 0, std::memory_order_release);
+        static char last_edge_status[192]{};
+        char status[192]{};
+        std::snprintf(
+            status,
+            sizeof(status),
+            "vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d\n",
+            viewport,
+            resolved ? 1 : 0,
+            static_cast<int>(abi),
+            static_cast<int>(sites[Endpoints].status),
+            static_cast<int>(sites[Divider].status),
+            static_cast<int>(sites[Wrap].status),
+            ok_ep ? 1 : 0,
+            ok_div ? 1 : 0,
+            ok_wrap ? 1 : 0,
+            enabled ? 1 : 0);
+        if (std::strcmp(status, last_edge_status) != 0) {
+            std::strncpy(last_edge_status, status, sizeof(last_edge_status) - 1);
+            last_edge_status[sizeof(last_edge_status) - 1] = '\0';
+            if (FILE *fp = std::fopen("/data/user/0/com.miui.home/files/hc_folder_edge_status", "w")) {
+                std::fputs(status, fp);
+                std::fclose(fp);
+            }
+        }
     }
 }
 
