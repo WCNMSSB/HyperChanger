@@ -3186,21 +3186,9 @@ class HyperSystemUiModule : XposedModule() {
 
     private fun installSoftGlassThemeClassLoadGuard(preferences: SharedPreferences) {
         if (!ModuleSafetyRuntime.allows(SafetySection.GLASS)) return
-        runCatching {
-            hook(ClassLoader::class.java.getMethod("loadClass", String::class.java))
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .setId("soft-glass-theme:plugin-class-load")
-                .intercept { chain ->
-                    val result = chain.proceed()
-                    if (result is Class<*> && result.name == MIUI_THEME_UTILS_CLASS) {
-                        installSoftGlassThemePluginClass(result, preferences)
-                    }
-                    result
-                }
-            btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Installed plugin ThemeUtils class-load guard")
-        }.onFailure { error ->
-            btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.WARN, TAG, "Could not install plugin ThemeUtils class-load guard", error)
-        }
+        // Replaced global ClassLoader.loadClass hook with unified PluginInstance.loadPlugin() probing
+        // to prevent screen-off SystemUI ANR from InvocationTargetException/nativeFillInStackTrace.
+        btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Plugin ThemeUtils discovery delegated to PluginInstance probe")
     }
 
     private fun installSoftGlassThemePluginClass(
@@ -3915,15 +3903,7 @@ class HyperSystemUiModule : XposedModule() {
             val recorderHook = os4100ScreenRecorderIslandHook
             val faceHook = lockscreenFaceUnlockHook
             val volumeHook = os4100MultiAppVolumeHook
-            val loadClassMethod = ClassLoader::class.java.getMethod("loadClass", String::class.java)
-            // ClassLoader.loadClass(String, boolean) is protected on Android.  Looking it up
-            // with getMethod() throws before either discovery hook is installed, which leaves
-            // lazily loaded SystemUI plugin classes invisible to the module.
-            val loadClassWithResolveMethod = ClassLoader::class.java.getDeclaredMethod(
-                "loadClass",
-                String::class.java,
-                Boolean::class.javaPrimitiveType,
-            ).apply { isAccessible = true }
+
             fun handleLoadedClass(loadedClass: Class<*>) {
                 // Reject unrelated loads before ThreadLocal writes and synchronized feature callbacks.
                 // Face unlock also matches vendor classes outside the usual SystemUI namespaces.
@@ -4021,33 +4001,185 @@ class HyperSystemUiModule : XposedModule() {
                     controlCenterClassDiscoveryInProgress.remove()
                 }
             }
-            hook(loadClassMethod)
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .setId("dynamic-island-class-discovery")
-                .intercept { chain ->
-                    val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                    handleLoadedClass(loadedClass)
-                    loadedClass
+            val exactDiscoveryClasses = listOf(
+                "com.android.systemui.MiPlayController",
+                "com.android.systemui.MiPlayDetailViewModel",
+                "com.android.systemui.QSControlMiPlayDetailContent",
+                "com.android.systemui.QSControlMiPlayDetailContentSupportLand",
+                "com.android.systemui.QSControlMiPlayDetailHeader",
+                "com.android.systemui.SystemUIApplication",
+                "com.android.systemui.controlcenter.policy.ControlCenterControllerImpl",
+                "com.android.systemui.controlcenter.shade.CombinedHeaderController",
+                "com.android.systemui.controlcenter.shade.ControlCenterCarrierText",
+                "com.android.systemui.controlcenter.shade.MiuiCarrierTextLayout",
+                "com.android.systemui.miplay.material.MiPlayMaterialTokensKt",
+                "com.android.systemui.miui.volume.MiuiVolumeDialogRes",
+                "com.android.systemui.miui.volume.Util",
+                "com.android.systemui.miui.volume.VolumeColumn",
+                "com.android.systemui.miui.volume.VolumeColumnRes",
+                "com.android.systemui.miui.volume.VolumePanelViewController",
+                "com.android.systemui.plugins.miui.qs.MiuiQSTile",
+                "com.android.systemui.qs.MiuiPageIndicator",
+                "com.android.systemui.qs.MiuiQSContainer",
+                "com.android.systemui.qs.MiuiQSContainerController",
+                "com.android.systemui.qs.MiuiQSHeaderView",
+                "com.android.systemui.qs.MiuiQSPanel",
+                "com.android.systemui.qs.MiuiQuickQSPanel",
+                "com.android.systemui.qs.MiuiTileLayout",
+                "com.android.systemui.qs.brightness.MiuiBrightnessMirrorController",
+                "com.android.systemui.qs.tileimpl.MiuiQSFactory",
+                "com.android.systemui.qs.tileimpl.MiuiQSIconViewImpl",
+                "com.android.systemui.qs.tileimpl.MiuiQSTileBaseView",
+                "com.android.systemui.qs.tileimpl.MiuiQSTileView",
+                "com.android.systemui.settings.brightness.BrightnessSliderView",
+                "com.android.systemui.statusbar.MiuiStatusBarIconViewHelper",
+                "com.android.systemui.statusbar.notification.ExpandedNotification",
+                "com.android.systemui.statusbar.notification.MiuiNotificationListener",
+                "com.android.systemui.statusbar.notification.NotificationProviderPublic",
+                "com.android.systemui.statusbar.notification.collection.coordinator.FoldCoordinator",
+                "com.android.systemui.statusbar.notification.interruption.KeyguardNotificationVisibilityProviderImpl",
+                "com.android.systemui.statusbar.notification.row.ExpandableViewInjector",
+                "com.android.systemui.statusbar.notification.row.HybridNotificationView",
+                "com.android.systemui.statusbar.notification.row.NotificationContentView",
+                "com.android.systemui.statusbar.phone.DarkIconDispatcherImpl",
+                "com.android.systemui.statusbar.views.MiuiBatteryMeterView",
+                "com.miui.systemui.controlcenter.data.repository.ControlCenterSettingsRepositoryImpl",
+                "com.miui.systemui.notification.MiuiBaseNotifUtil",
+                "com.miui.systemui.notification.NotificationSettingsManager",
+                "com.miui.systemui.notification.domain.interactor.NotificationStackingInteractor",
+                "com.miui.systemui.util.MiBlurCompat",
+                "com.miui.systemui.util.MiGlassCompat",
+                "miui.systemui.controlcenter.panel.SecondaryPanelRouter",
+                "miui.systemui.controlcenter.panel.main.MainPanelAnimController",
+                "miui.systemui.controlcenter.panel.main.MainPanelContentDistributor",
+                "miui.systemui.controlcenter.panel.main.MainPanelController",
+                "miui.systemui.controlcenter.panel.main.MainPanelModeController",
+                "miui.systemui.controlcenter.panel.main.MainPanelTouchController",
+                "miui.systemui.controlcenter.panel.main.header.EmptyHeaderController",
+                "miui.systemui.controlcenter.panel.main.header.EmptyHeaderMirrorController",
+                "miui.systemui.controlcenter.panel.main.header.MainPanelHeaderController",
+                "miui.systemui.controlcenter.panel.main.media.MediaPlayerController",
+                "miui.systemui.controlcenter.panel.main.qs.QSCardsController",
+                "miui.systemui.controlcenter.panel.main.recyclerview.MainPanelAdapter",
+                "miui.systemui.controlcenter.panel.secondary.DetailCallback",
+                "miui.systemui.controlcenter.panel.secondary.DetailFromView",
+                "miui.systemui.controlcenter.panel.secondary.DetailPanelParams",
+                "miui.systemui.controlcenter.panel.secondary.media.MediaPanelAnimator",
+                "miui.systemui.controlcenter.panel.secondary.media.MediaPanelController",
+                "miui.systemui.controlcenter.panel.secondary.media.MediaPanelDelegate",
+                "miui.systemui.controlcenter.qs.DrawableIcon",
+                "miui.systemui.controlcenter.qs.QSController",
+                "miui.systemui.controlcenter.qs.tileview.QSCardItemView",
+                "miui.systemui.controlcenter.qs.tileview.QSTileItemIconView",
+                "miui.systemui.controlcenter.utils.ControlCenterUtils",
+                "miui.systemui.controlcenter.windowview.ControlCenterExpandController",
+                "miui.systemui.controlcenter.windowview.ControlCenterWindowViewController",
+                "miui.systemui.controlcenter.windowview.ControlCenterWindowViewImpl",
+                "miui.systemui.dynamicisland.DynamicIslandBackgroundView",
+                "miui.systemui.dynamicisland.window.DynamicIslandWindowController",
+                "miui.systemui.dynamicisland.window.DynamicIslandWindowViewController",
+                "miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView",
+                "miui.systemui.flashlight.NotificationManager",
+                "miui.systemui.notification.NotificationSettingsManager",
+                "miui.systemui.notification.focus.FocusNotifUtils",
+                "miui.systemui.quicksettings.DrawableIcon",
+                "miui.systemui.quicksettings.LocalMiuiQSTilePlugin",
+                "miui.systemui.ui.material.MaterialBackgroundExt",
+                "miui.systemui.util.AnimatedVectorDrawableUtils",
+                "miui.systemui.util.CommonUtils",
+                "miui.systemui.util.MiBackgroundStyle",
+                "miui.systemui.util.MiBlurCompat",
+                "miui.systemui.util.MiuiColorBlendToken",
+                CONTROL_CENTER_EDIT_BUTTON_CONTROLLER_CLASS,
+                CONTROL_CENTER_CONTENT_DISTRIBUTOR_CLASS,
+                CONTROL_CENTER_MAIN_PANEL_CONTROLLER_CLASS,
+                CONTROL_CENTER_EXPAND_CONTROLLER_CLASS,
+                CONTROL_CENTER_HEADER_CONTROLLER_CLASS,
+                CONTROL_CENTER_TOUCH_CONTROLLER_CLASS,
+                CONTROL_CENTER_EVENT_HANDLER_CLASS,
+                DYNAMIC_ISLAND_BACKGROUND_CLASS,
+                PLUGIN_NOTIFICATION_SETTINGS_MANAGER_CLASS,
+                MIUI_THEME_UTILS_CLASS,
+            ) + GLOBAL_ACTION_DISCOVERY_TARGETS + CORNER_DISCOVERY_TARGETS + VOLUME_DISCOVERY_TARGETS
+            val uniqueDiscoveryClasses = exactDiscoveryClasses.distinct()
+            val probedClassLoaders = java.util.Collections.synchronizedMap(java.util.WeakHashMap<ClassLoader, Boolean>())
+
+            fun dispatchUnifiedLoadedClass(loadedClass: Class<*>) {
+                val name = loadedClass.name
+                if (name == MIUI_THEME_UTILS_CLASS) {
+                    installSoftGlassThemePluginClass(loadedClass, preferences)
                 }
-            hook(loadClassWithResolveMethod)
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .setId("dynamic-island-class-discovery-resolve")
-                .intercept { chain ->
-                    val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                    handleLoadedClass(loadedClass)
-                    loadedClass
+                if (name in CORNER_DISCOVERY_TARGETS) {
+                    installLoadedCornerRadiusHook(loadedClass, preferences)
                 }
-            // The plugin may have loaded before SystemUI delivered its package callback.
-            runCatching { systemUiClassLoader.loadClass(CONTROL_CENTER_EDIT_BUTTON_CONTROLLER_CLASS) }
-                .getOrNull()
-                ?.let(::handleLoadedClass)
-            runCatching { systemUiClassLoader.loadClass(CONTROL_CENTER_MAIN_PANEL_CONTROLLER_CLASS) }
-                .getOrNull()
-                ?.let(::handleLoadedClass)
-            runCatching { systemUiClassLoader.loadClass(CONTROL_CENTER_EXPAND_CONTROLLER_CLASS) }
-                .getOrNull()
-                ?.let(::handleLoadedClass)
-            btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Installed dynamic-island plugin class discovery hook")
+                if (name in VOLUME_DISCOVERY_TARGETS) {
+                    installLoadedVolumePanelHook(loadedClass, preferences)
+                }
+                handleLoadedClass(loadedClass)
+            }
+
+            fun probeClassLoaderOnce(loader: ClassLoader, source: String) {
+                val alreadyProbed = synchronized(probedClassLoaders) {
+                    if (probedClassLoaders.containsKey(loader)) true
+                    else {
+                        probedClassLoaders[loader] = true
+                        false
+                    }
+                }
+                if (alreadyProbed) return
+                var hitCount = 0
+                uniqueDiscoveryClasses.forEach { className ->
+                    val cls = runCatching { Class.forName(className, false, loader) }.getOrNull()
+                    if (cls != null) {
+                        hitCount++
+                        runCatching { dispatchUnifiedLoadedClass(cls) }
+                    }
+                }
+                btm.m.os4.systemuihook.HookModuleLogger.log(
+                    this,
+                    Log.INFO,
+                    TAG,
+                    "Probed $hitCount/${uniqueDiscoveryClasses.size} discovery classes on $source loader",
+                )
+            }
+
+            // Probe SystemUI's own loader immediately (plugin may already be loaded).
+            probeClassLoaderOnce(systemUiClassLoader, "systemui")
+
+            // Hook PluginInstance.loadPlugin() instead of global ClassLoader.loadClass().
+            // This eliminates the screen-off SystemUI ANR (InvocationTargetException / nativeFillInStackTrace)
+            // while discovering every Control Center, corner-radius, volume, and island plugin class once per loader.
+            val pluginInstanceClass = systemUiClassLoader.loadClass("com.android.systemui.shared.plugins.PluginInstance")
+            hookDeoptimized(pluginInstanceClass.getDeclaredMethod("loadPlugin"))
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .setId("unified-plugin-class-discovery")
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    runCatching {
+                        val instance = chain.thisObject ?: return@runCatching
+                        var pluginLoader: ClassLoader? = runCatching {
+                            pluginInstanceClass.getMethod("getPlugin").invoke(instance)?.javaClass?.classLoader
+                        }.getOrNull()
+                        if (pluginLoader == null) {
+                            var fieldOwner: Class<*>? = instance.javaClass
+                            while (fieldOwner != null && pluginLoader == null) {
+                                pluginLoader = runCatching {
+                                    val field = fieldOwner!!.getDeclaredField("mPlugin")
+                                    field.isAccessible = true
+                                    field.get(instance)?.javaClass?.classLoader
+                                }.getOrNull()
+                                fieldOwner = fieldOwner.superclass
+                            }
+                        }
+                        if (pluginLoader != null) {
+                            probeClassLoaderOnce(pluginLoader, "plugin")
+                        }
+                    }.onFailure { error ->
+                        btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.WARN, TAG, "Could not probe plugin loader", error)
+                    }
+                    result
+                }
+            btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.INFO, TAG, "Installed unified PluginInstance class discovery hook (no ClassLoader.loadClass hooks)")
         }.onFailure { error ->
             btm.m.os4.systemuihook.HookModuleLogger.log(this, Log.ERROR, TAG, "Could not install dynamic-island plugin class discovery hook", error)
         }
@@ -10999,22 +11131,8 @@ class HyperSystemUiModule : XposedModule() {
 
     private fun installCornerRadiusHooks(preferences: SharedPreferences) {
         controlCenterRadiusRuntime = ControlCenterRadiusRuntimeSettings(preferences)
-        // Accessing the lazy delegate inside loadClass can deadlock SystemUI at startup.
-        val volumeHook = os4100MultiAppVolumeHook
-        // MIUI loads its Control Center implementation through a plugin class loader.
-        // Discover target classes at the point that loader resolves them.
-        hook(ClassLoader::class.java.getMethod("loadClass", String::class.java))
-            .setExceptionMode(ExceptionMode.PROTECTIVE)
-            .setId("control-center-class-discovery")
-            .intercept { chain ->
-                val loadedClass = chain.proceed() as? Class<*> ?: return@intercept null
-                val name = loadedClass.name
-                if (name in CORNER_DISCOVERY_TARGETS) installLoadedCornerRadiusHook(loadedClass, preferences)
-                if (name in VOLUME_DISCOVERY_TARGETS) installLoadedVolumePanelHook(loadedClass, preferences)
-                dispatchMultiAppVolumeClass(loadedClass, preferences, volumeHook)
-                loadedClass
-            }
-
+        // Replaced global ClassLoader.loadClass hook with unified PluginInstance.loadPlugin() probing
+        // to prevent screen-off SystemUI ANR while keeping all corner/volume/Control Center hooks active.
         if (ModuleSafetyRuntime.allows(SafetySection.CONTROL_CENTER)) hook(View::class.java.getMethod("setBackground", Drawable::class.java))
             .setExceptionMode(ExceptionMode.PROTECTIVE)
             .setId("slider-background-radius")
