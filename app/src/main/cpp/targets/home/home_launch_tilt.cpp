@@ -1231,7 +1231,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
             ParsedSfAnim p_only{};
             if (parse_and_rewrite_sf_animation_params(raw_params_only, cfg, p_only, false, false)) {
                 const bool is_open_only = p_only.width.end > p_only.width.start;
-                const bool is_app_icon_only = (p_only.anim_type == 2);
+                const bool is_app_icon_only = (p_only.anim_type == 1 || p_only.anim_type == 2);
                 if (!is_open_only && is_app_icon_only) {
                     PredBackHandoff handoff{};
                     const int64_t now_ms = monotonic_ms();
@@ -1268,7 +1268,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
     if (!cfg.enabled || !parsed_ok) {
         if (!cfg.enabled && parsed_ok) {
             const bool is_open_only = parsed.width.end > parsed.width.start;
-            const bool is_app_icon_only = (parsed.anim_type == 2);
+            const bool is_app_icon_only = (parsed.anim_type == 1 || parsed.anim_type == 2);
             if (!is_open_only && is_app_icon_only) {
                 PredBackHandoff handoff{};
                 const int64_t now_ms = monotonic_ms();
@@ -1285,7 +1285,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
     //   animType == 1 -> LayerSnapshot::executeIconAnim (scaleY = cur_h / validIconHeight)
     //   animType == 2 -> LayerSnapshot::executeAppAnim  (scaleY = cur_h / full_h)
     const bool is_icon_layer = (parsed.anim_type == 1);
-    const bool is_app_or_icon_anim = (parsed.anim_type == 2);
+    const bool is_app_or_icon_anim = (parsed.anim_type == 1 || parsed.anim_type == 2);
     const float dw = std::fabs(parsed.width.end - parsed.width.start);
     const float dh = std::fabs(parsed.height.end - parsed.height.start);
 
