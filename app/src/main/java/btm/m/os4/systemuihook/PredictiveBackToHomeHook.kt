@@ -513,49 +513,11 @@ internal object PredictiveBackToHomeHook {
                                         }
                                     }.getOrDefault(false)
                                 }
-                                val arStateBefore = runCatching {
-                                    findFieldInHierarchy(targetAr.javaClass, "mState")?.get(targetAr)?.toString()
-                                }.getOrNull() ?: "?"
-                                val makeVisOk = runCatching {
-                                    val m2 = findMethodInHierarchy(
-                                        targetAr.javaClass,
-                                        "makeVisibleIfNeeded",
-                                        findAnyDeclaredMethod(targetAr.javaClass, "makeVisibleIfNeeded")?.parameterTypes?.getOrNull(0)
-                                            ?: Any::class.java,
-                                        Boolean::class.javaPrimitiveType!!,
-                                    )
-                                    if (m2 != null) {
-                                        m2.invoke(targetAr, null, false)
-                                        true
-                                    } else {
-                                        val m1 = findAnyDeclaredMethod(targetAr.javaClass, "makeVisibleIfNeeded")
-                                        when (m1?.parameterCount) {
-                                            0 -> { m1.invoke(targetAr); true }
-                                            1 -> { m1.invoke(targetAr, null); true }
-                                            2 -> { m1.invoke(targetAr, null, false); true }
-                                            else -> false
-                                        }
-                                    }
-                                }.getOrDefault(false)
-                                // Explicitly trigger client visibility & lifecycle dispatch so com.miui.home
-                                // transitions out of View.GONE (NO_SURFACE) and draws its icons behind the card.
-                                val updateVisOk = runCatching {
-                                    val m = findAnyDeclaredMethod(targetAr.javaClass, "updateVisibility")
-                                    when (m?.parameterCount) {
-                                        0 -> { m.invoke(targetAr); true }
-                                        1 -> { m.invoke(targetAr, true); true }
-                                        else -> false
-                                    }
-                                }.getOrDefault(false)
                                 ensureOk = tryEnsureOn(t) || tryEnsureOn(root) ||
                                     tryEnsureOn(findMethodInHierarchy(t.javaClass, "getDisplayContent")?.invoke(t))
                                 runCatching {
                                     findMethodInHierarchy(wms.javaClass, "requestTraversal")?.invoke(wms)
                                 }
-                                val arStateAfter = runCatching {
-                                    findFieldInHierarchy(targetAr.javaClass, "mState")?.get(targetAr)?.toString()
-                                }.getOrNull() ?: "?"
-                                logInfo("wakeHomeDetail: state=$arStateBefore->$arStateAfter makeVis=$makeVisOk updateVis=$updateVisOk")
                             }
                         }
                     }
