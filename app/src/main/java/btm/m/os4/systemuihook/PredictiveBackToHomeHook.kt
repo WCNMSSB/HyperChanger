@@ -1260,7 +1260,7 @@ internal object PredictiveBackToHomeHook {
                             if (scToReset.isValid) {
                                 applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                             }
-                        }, 90L)
+                        }, 70L)
                     }
                 }
                 notifyFinishedLocked(triggerBack, cb, token)
