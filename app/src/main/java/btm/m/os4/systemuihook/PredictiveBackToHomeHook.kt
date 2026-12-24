@@ -1256,6 +1256,31 @@ internal object PredictiveBackToHomeHook {
                 if (triggerBack) {
                     runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
                     if (scToReset != null && scToReset.isValid) {
+                        val pinDelays = longArrayOf(8L, 16L, 24L, 34L, 46L, 58L)
+                        for (delayMs in pinDelays) {
+                            animHandler.postDelayed({
+                                if (scToReset.isValid) {
+                                    // Re-pin ONLY the closing Task pose during the handoff window so WM's
+                                    // transition reset cannot snap pos->(0,0) / corner->0 before com.miui.home
+                                    // starts its first SFAnimation frame (3.344s-3.368s in v14).
+                                    runCatching {
+                                        SurfaceControl.Transaction().use { tx ->
+                                            tx.setVisibility(scToReset, true)
+                                            api.txSetWindowCropMethod?.invoke(tx, scToReset, boundsWidth.toInt(), boundsHeight.toInt())
+                                            if (api.txSetScaleMethod != null) {
+                                                api.txSetScaleMethod.invoke(tx, scToReset, holdScale, holdScale)
+                                            } else {
+                                                api.txSetMatrixMethod.invoke(tx, scToReset, holdScale, 0f, 0f, holdScale)
+                                            }
+                                            tx.setPosition(scToReset, holdX, holdY)
+                                            api.txSetCornerRadiusMethod?.invoke(tx, scToReset, holdCorner)
+                                            tx.setAlpha(scToReset, 1f)
+                                            tx.apply()
+                                        }
+                                    }
+                                }
+                            }, delayMs)
+                        }
                         animHandler.postDelayed({
                             if (scToReset.isValid) {
                                 applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
