@@ -721,8 +721,6 @@ internal object PredictiveBackToHomeHook {
 
         private var closingLeash: SurfaceControl? = null
         private var openingLeash: SurfaceControl? = null
-        private var openingRemoteLeash: SurfaceControl? = null
-        private var closingRemoteLeash: SurfaceControl? = null
         private var homeSurfaces: List<SurfaceControl> = emptyList()
         private var wpSurfaces: List<SurfaceControl> = emptyList()
         private var homeWakeState: FrameworkApi.HomeWakeState? = null
@@ -886,9 +884,6 @@ internal object PredictiveBackToHomeHook {
                     if (mode == MODE_CLOSING && (realTaskSc != null || (leash != null && leash.isValid))) {
                         val activeSc = realTaskSc ?: leash!!
                         closingLeash = activeSc
-                        if (leash != null && leash.isValid && leash !== activeSc) {
-                            closingRemoteLeash = leash
-                        }
                         val rect = runCatching {
                             (api.targetScreenBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
                                 ?: (api.targetLocalBoundsField?.get(target) as? Rect)?.takeIf { !it.isEmpty }
@@ -899,11 +894,6 @@ internal object PredictiveBackToHomeHook {
                         }
                         runCatching {
                             SurfaceControl.Transaction().use { tx ->
-                                val cRemote = closingRemoteLeash
-                                if (cRemote != null && cRemote.isValid) {
-                                    tx.setVisibility(cRemote, true)
-                                    tx.setAlpha(cRemote, 1f)
-                                }
                                 tx.setVisibility(activeSc, true)
                                 tx.setAlpha(activeSc, 1f)
                                 api.txSetWindowCropMethod?.invoke(tx, activeSc, boundsWidth.toInt(), boundsHeight.toInt())
@@ -915,22 +905,8 @@ internal object PredictiveBackToHomeHook {
                     } else if (mode == MODE_OPENING && (realTaskSc != null || (leash != null && leash.isValid))) {
                         val activeOpen = realTaskSc ?: leash!!
                         openingLeash = activeOpen
-                        if (leash != null && leash.isValid && leash !== activeOpen) {
-                            openingRemoteLeash = leash
-                        }
                         runCatching {
                             SurfaceControl.Transaction().use { tx ->
-                                val oRemote = openingRemoteLeash
-                                if (oRemote != null && oRemote.isValid) {
-                                    tx.setVisibility(oRemote, true)
-                                    tx.setAlpha(oRemote, 1f)
-                                    if (api.txSetScaleMethod != null) {
-                                        api.txSetScaleMethod.invoke(tx, oRemote, 1f, 1f)
-                                    } else {
-                                        api.txSetMatrixMethod.invoke(tx, oRemote, 1f, 0f, 0f, 1f)
-                                    }
-                                    tx.setPosition(oRemote, 0f, 0f)
-                                }
                                 tx.setAlpha(activeOpen, 1f)
                                 tx.setVisibility(activeOpen, true)
                                 val wake = api.wakeHomeActivityForBack(controller, taskId)
@@ -1124,10 +1100,8 @@ internal object PredictiveBackToHomeHook {
             runCatching {
                 SurfaceControl.Transaction().use { tx ->
                     val oSc = openingLeash
-                    val oRemote = openingRemoteLeash
-                    val cRemote = closingRemoteLeash
                     val wps = wpSurfaces
-                    val blurPx = ((1f - scale) / 0.16f).coerceIn(0f, 1f).let { (it * 48f).toInt() }
+                    val blurPx = ((1f - scale) / 0.16f).coerceIn(0f, 1f).let { (it * 36f).toInt() }
                     for (i in wps.indices) {
                         val wSc = wps[i]
                         if (wSc.isValid) {
@@ -1135,24 +1109,6 @@ internal object PredictiveBackToHomeHook {
                             tx.setAlpha(wSc, 1f)
                             runCatching { api.txSetBackgroundBlurRadiusMethod?.invoke(tx, wSc, blurPx) }
                         }
-                    }
-                    // Keep the WM predict_back animation-leashes visible at identity so Home Task=1
-                    // icons are not hidden inside their animation leash during drag.
-                    if (oRemote != null && oRemote.isValid) {
-                        tx.setVisibility(oRemote, true)
-                        tx.setAlpha(oRemote, 1f)
-                        runCatching {
-                            if (api.txSetScaleMethod != null) {
-                                api.txSetScaleMethod.invoke(tx, oRemote, 1f, 1f)
-                            } else {
-                                api.txSetMatrixMethod.invoke(tx, oRemote, 1f, 0f, 0f, 1f)
-                            }
-                            tx.setPosition(oRemote, 0f, 0f)
-                        }
-                    }
-                    if (cRemote != null && cRemote.isValid) {
-                        tx.setVisibility(cRemote, true)
-                        tx.setAlpha(cRemote, 1f)
                     }
                     val homes = homeSurfaces
                     for (i in homes.indices) {
@@ -1290,8 +1246,6 @@ internal object PredictiveBackToHomeHook {
                 }
                 closingLeash = null
                 openingLeash = null
-                openingRemoteLeash = null
-                closingRemoteLeash = null
                 val wakeToRestore = homeWakeState
                 homeWakeState = null
                 homeSurfaces = emptyList()
@@ -1305,7 +1259,7 @@ internal object PredictiveBackToHomeHook {
                             if (scToReset.isValid) {
                                 applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                             }
-                        }, 24L)
+                        }, 55L)
                     }
                 }
                 notifyFinishedLocked(triggerBack, cb, token)
@@ -1347,8 +1301,6 @@ internal object PredictiveBackToHomeHook {
                 }
                 closingLeash = null
                 openingLeash = null
-                openingRemoteLeash = null
-                closingRemoteLeash = null
                 val wakeToRestore = homeWakeState
                 homeWakeState = null
                 homeSurfaces = emptyList()
