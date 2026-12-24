@@ -1100,9 +1100,17 @@ internal object PredictiveBackToHomeHook {
             runCatching {
                 SurfaceControl.Transaction().use { tx ->
                     val oSc = openingLeash
-                    // Do not force wallpaper surfaces visible/alpha=1/blur each frame on HyperOS 4;
-                    // the dock icons flash briefly at drag start (3.57s / 8.05s) and get covered once
-                    // wallpaper overlay surfaces are forced on top of Task=1. Keep WM's native order.
+                    val wps = wpSurfaces
+                    // Keep wallpaper surfaces visible at alpha=1 every frame so the backdrop behind
+                    // the shrinking card never drops to pure black (as seen in v11 at 4.10s-4.65s
+                    // and 6.80s-7.00s), without applying per-frame background blur.
+                    for (i in wps.indices) {
+                        val wSc = wps[i]
+                        if (wSc.isValid) {
+                            tx.setVisibility(wSc, true)
+                            tx.setAlpha(wSc, 1f)
+                        }
+                    }
                     val homes = homeSurfaces
                     for (i in homes.indices) {
                         val hSc = homes[i]
