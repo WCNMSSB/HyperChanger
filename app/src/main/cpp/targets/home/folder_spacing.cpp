@@ -652,7 +652,7 @@ void update_home_appearance(const std::vector<nhk::ExecutableMapping> &mappings,
         std::snprintf(
             status,
             sizeof(status),
-            "v=6 vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d err=%d dcache=%d\n",
+            "v=7 vp=%u resolved=%d abi=%d ep=%d div=%d wrap=%d ok_ep=%d ok_div=%d ok_wrap=%d enabled=%d err=%d dcache=%d\n",
             viewport,
             resolved ? 1 : 0,
             static_cast<int>(abi),
@@ -1336,15 +1336,8 @@ void *worker(void *) {
                 __android_log_print(ANDROID_LOG_WARN, kTag,
                     "Folder resolver pending: mappings=%zu value=%d", mappings.size(), settings.value);
             update_widgets(mappings, snapshot.widgets, tick);
-            const bool native_dock_pending = material.native_dock_enabled &&
-                std::ranges::count_if(effect_slots, [](const EffectSlot &s) { return s.native_parameter != 0; }) < 4;
-            if (native_dock_pending) {
-                update_effects(mappings, material, snapshot.multi_split, tick);
-                update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
-            } else {
-                update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
-                update_effects(mappings, material, snapshot.multi_split, tick);
-            }
+            update_home_appearance(mappings, snapshot.folder_fullscreen_blur, snapshot.folder_viewport, snapshot.appearance, snapshot.menu);
+            update_effects(mappings, material, snapshot.multi_split, tick);
         }
         const auto requested = snapshot.menu.color_mode;
         const auto applied = shortcut_color_mode.load(std::memory_order_acquire);
@@ -1375,9 +1368,21 @@ void *worker(void *) {
 void start_folder_spacing();
 
 void refresh_home_effects_on_load() {
-    // Never block com.miui.home's main thread inside dlopen("libapp.so") waiting on
-    // observer_mutex or scanning the 34MB libapp.so image (causes 5s input ANRs).
-    // The hc-folder worker already polls every 2ms during startup and applies all hooks.
+    // Fast-path: if a Build-ID-verified Dock RVA cache exists, install Native Dock
+    // immediately (< 2ms, zero 34MB scan) before Flutter builds the first desktop frame.
+    // Never run full scans on the main thread inside dlopen("libapp.so").
+    {
+        const auto snapshot = read_config();
+        if (snapshot.material.native_dock_enabled && observer_mutex.try_lock()) {
+            const std::lock_guard<std::mutex> lock(observer_mutex, std::adopt_lock);
+            const auto mappings = inventory();
+            for (const auto &generation : nhk::runtime_generations(mappings)) {
+                if (try_install_native_dock_from_cache(generation, snapshot.material)) {
+                    break;
+                }
+            }
+        }
+    }
     start_folder_spacing();
 }
 
