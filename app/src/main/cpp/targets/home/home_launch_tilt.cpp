@@ -1144,14 +1144,17 @@ bool read_predback_handoff(int64_t now_ms, PredBackHandoff &out) {
     }
 
     {
-        char status[256] = {};
+        char status[320] = {};
         std::snprintf(
             status,
             sizeof(status),
-            "now=%lld valid=%d age=%lld prop=\"%s\"\n",
+            "now=%lld valid=%d age=%lld posFn=%d matFn=%d crFn=%d prop=\"%s\"\n",
             static_cast<long long>(now_ms),
             best.valid ? 1 : 0,
             best.valid ? static_cast<long long>(now_ms - best.ts_ms) : -1LL,
+            g_tx_set_position != nullptr ? 1 : 0,
+            g_tx_set_matrix != nullptr ? 1 : 0,
+            g_tx_set_corner_radius != nullptr ? 1 : 0,
             prop_buf);
         write_predback_status(status);
     }

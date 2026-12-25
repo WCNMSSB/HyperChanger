@@ -1279,11 +1279,11 @@ internal object PredictiveBackToHomeHook {
                         // Synchronously re-pin immediately after onBackInvoked() and across the
                         // handoff window so Task never flashes back to 1.0x before frame 0 takeover.
                         applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
-                        val pinDelays = longArrayOf(4L, 8L, 12L, 16L, 20L, 24L, 30L, 38L, 46L, 56L)
+                        val pinDelays = longArrayOf(4L, 8L, 12L, 16L, 20L, 24L, 32L, 40L, 48L)
                         for (d in pinDelays) {
                             animHandler.postDelayed({
                                 if (scToReset.isValid) {
-                                    applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
+                                    applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
                                 }
                             }, d)
                         }
@@ -1292,7 +1292,7 @@ internal object PredictiveBackToHomeHook {
                             if (scToReset.isValid) {
                                 applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                             }
-                        }, 70L)
+                        }, 65L)
                     } else {
                         notifyFinishedLocked(triggerBack, cb, token)
                     }
