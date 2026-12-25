@@ -1281,14 +1281,21 @@ internal object PredictiveBackToHomeHook {
                                 }
                             }, delayMs)
                         }
+                        // Defer finishTransition / onAnimationFinished until the 70ms handoff ends so
+                        // WM does not destroy the predict_back leash and flash Task=1.0x fullscreen
+                        // at t=+30ms (0.812s / 3.635s in v15).
                         animHandler.postDelayed({
                             if (scToReset.isValid) {
                                 applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                             }
+                            notifyFinishedLocked(triggerBack, cb, token)
                         }, 70L)
+                    } else {
+                        notifyFinishedLocked(triggerBack, cb, token)
                     }
+                } else {
+                    notifyFinishedLocked(triggerBack, cb, token)
                 }
-                notifyFinishedLocked(triggerBack, cb, token)
 
             }
             activeSession.compareAndSet(this, null)
