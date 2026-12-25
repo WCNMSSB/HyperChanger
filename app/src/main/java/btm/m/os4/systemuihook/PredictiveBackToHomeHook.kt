@@ -1288,7 +1288,10 @@ internal object PredictiveBackToHomeHook {
                         // handoff window so Task never flashes back to 1.0x before frame 0 takeover.
                         applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
                         val pinActive = java.util.concurrent.atomic.AtomicBoolean(true)
-                        val pinDelays = longArrayOf(2L, 4L, 6L, 8L, 12L, 16L, 20L, 24L, 30L, 36L, 44L, 52L)
+                        // Stop pinning at 40ms so com.miui.home takes full control cleanly once
+                        // CLOSE_TO_HOME begins, and defer finishTransition() to 95ms so we never
+                        // terminate the animation layer early on slower releases (as in v23 g1-g3).
+                        val pinDelays = longArrayOf(2L, 4L, 8L, 12L, 16L, 20L, 24L, 32L, 40L)
                         for (d in pinDelays) {
                             animHandler.postDelayed({
                                 if (pinActive.get() && scToReset.isValid) {
@@ -1300,9 +1303,9 @@ internal object PredictiveBackToHomeHook {
                             pinActive.set(false)
                             notifyFinishedLocked(triggerBack, cb, token)
                             if (scToReset.isValid) {
-                                applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f, sync = true)
+                                applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                             }
-                        }, 65L)
+                        }, 95L)
                     } else {
                         notifyFinishedLocked(triggerBack, cb, token)
                     }
