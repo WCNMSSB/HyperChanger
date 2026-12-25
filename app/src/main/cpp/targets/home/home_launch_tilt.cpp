@@ -1187,10 +1187,18 @@ bool apply_predback_handoff_start(void *tx, const void *sp_sc, void *raw_params,
     std::memcpy(&map_size, base + 0x20, sizeof(map_size));
     if (node == nullptr || map_size == 0 || map_size > 64) return false;
 
-    const float new_w = h.bounds_w * h.scale;
-    const float new_h = h.bounds_h * h.scale;
-    const float new_cx = h.pos_x + new_w * 0.5f;
-    const float new_cy = h.pos_y + new_h * 0.5f;
+    const float app_w = h.bounds_w * h.scale;
+    const float app_h = h.bounds_h * h.scale;
+    const float new_cx = h.pos_x + app_w * 0.5f;
+    const float new_cy = h.pos_y + app_h * 0.5f;
+    // Tuck the white icon layer (anim_type == 1) slightly inside the opaque app card on
+    // frames 0-2 so no white outer border can ever peek around the shrinking dark card.
+    const bool is_icon = (parsed.anim_type == 1);
+    const float tuck = is_icon ? 0.86f : 1.0f;
+    const float new_w = app_w * tuck;
+    const float new_h = app_h * tuck;
+    const float tx_pos_x = new_cx - new_w * 0.5f;
+    const float tx_pos_y = new_cy - new_h * 0.5f;
 
     uint32_t visited = 0;
     while (node != nullptr && node != end_node && visited < 64) {
@@ -1224,15 +1232,14 @@ bool apply_predback_handoff_start(void *tx, const void *sp_sc, void *raw_params,
         node = rb_next(node, end_node);
     }
     // Atomically stamp frame-0 handoff geometry onto the Transaction before startSFAnimation
-    // for BOTH app (anim_type == 2) and icon (anim_type == 1) layers so their bounding boxes
-    // match 1:1 on frame 0 (preventing both the 1.0x fullscreen flash and the giant white icon border).
+    // for BOTH app (anim_type == 2) and tucked icon (anim_type == 1) layers.
     if (tx != nullptr && sp_sc != nullptr && (parsed.anim_type == 1 || parsed.anim_type == 2)) {
         if (parsed.anim_type == 2) {
             if (g_tx_set_matrix != nullptr) {
                 g_tx_set_matrix(tx, sp_sc, h.scale, 0.0f, 0.0f, h.scale);
             }
             if (g_tx_set_position != nullptr) {
-                g_tx_set_position(tx, sp_sc, h.pos_x, h.pos_y);
+                g_tx_set_position(tx, sp_sc, tx_pos_x, tx_pos_y);
             }
             if (g_tx_set_corner_radius != nullptr && h.scale > 0.1f) {
                 const float local_corner = std::clamp(h.corner_px / h.scale, 0.0f, 260.0f);
@@ -1251,7 +1258,7 @@ bool apply_predback_handoff_start(void *tx, const void *sp_sc, void *raw_params,
                 g_tx_set_matrix(tx, sp_sc, sx, 0.0f, 0.0f, sy);
             }
             if (g_tx_set_position != nullptr) {
-                g_tx_set_position(tx, sp_sc, h.pos_x, h.pos_y);
+                g_tx_set_position(tx, sp_sc, tx_pos_x, tx_pos_y);
             }
         }
     }
