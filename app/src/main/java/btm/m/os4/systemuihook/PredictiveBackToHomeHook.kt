@@ -1254,32 +1254,33 @@ internal object PredictiveBackToHomeHook {
                 lastHomeScale = 1f
                 api.restoreHomeActivityAfterBack(controller, wakeToRestore, triggerBack)
                 if (triggerBack) {
-                    runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
-                    if (scToReset != null && scToReset.isValid) {
-                        val pinDelays = longArrayOf(8L, 16L, 24L, 34L, 46L, 58L)
-                        for (delayMs in pinDelays) {
-                            animHandler.postDelayed({
-                                if (scToReset.isValid) {
-                                    // Re-pin ONLY the closing Task pose during the handoff window so WM's
-                                    // transition reset cannot snap pos->(0,0) / corner->0 before com.miui.home
-                                    // starts its first SFAnimation frame (3.344s-3.368s in v14).
-                                    runCatching {
-                                        SurfaceControl.Transaction().use { tx ->
-                                            tx.setVisibility(scToReset, true)
-                                            api.txSetWindowCropMethod?.invoke(tx, scToReset, boundsWidth.toInt(), boundsHeight.toInt())
-                                            if (api.txSetScaleMethod != null) {
-                                                api.txSetScaleMethod.invoke(tx, scToReset, holdScale, holdScale)
-                                            } else {
-                                                api.txSetMatrixMethod.invoke(tx, scToReset, holdScale, 0f, 0f, holdScale)
-                                            }
-                                            tx.setPosition(scToReset, holdX, holdY)
-                                            api.txSetCornerRadiusMethod?.invoke(tx, scToReset, holdCorner)
-                                            tx.setAlpha(scToReset, 1f)
-                                            tx.apply()
-                                        }
+                    val pinClosingPose = {
+                        if (scToReset != null && scToReset.isValid) {
+                            runCatching {
+                                SurfaceControl.Transaction().use { tx ->
+                                    tx.setVisibility(scToReset, true)
+                                    api.txSetWindowCropMethod?.invoke(tx, scToReset, boundsWidth.toInt(), boundsHeight.toInt())
+                                    if (api.txSetScaleMethod != null) {
+                                        api.txSetScaleMethod.invoke(tx, scToReset, holdScale, holdScale)
+                                    } else {
+                                        api.txSetMatrixMethod.invoke(tx, scToReset, holdScale, 0f, 0f, holdScale)
                                     }
+                                    tx.setPosition(scToReset, holdX, holdY)
+                                    api.txSetCornerRadiusMethod?.invoke(tx, scToReset, holdCorner)
+                                    tx.setAlpha(scToReset, 1f)
+                                    tx.apply()
                                 }
-                            }, delayMs)
+                            }
+                        }
+                    }
+                    runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
+                    // Pin synchronously right after origCallback.onBackInvoked() so SurfaceFlinger
+                    // never latches WM's intermediate (0, 0) / square-corner frame (5.479s in v16).
+                    pinClosingPose()
+                    if (scToReset != null && scToReset.isValid) {
+                        val pinDelays = longArrayOf(4L, 8L, 12L, 16L, 20L, 24L, 30L, 38L, 46L, 56L)
+                        for (delayMs in pinDelays) {
+                            animHandler.postDelayed({ pinClosingPose() }, delayMs)
                         }
                         // Defer finishTransition / onAnimationFinished until the 70ms handoff ends so
                         // WM does not destroy the predict_back leash and flash Task=1.0x fullscreen
