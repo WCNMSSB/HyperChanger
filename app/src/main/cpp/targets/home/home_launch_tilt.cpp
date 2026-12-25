@@ -42,6 +42,8 @@ using TxSetSurfaceRotationFn = void *(*)(
     float layer_off_x, float layer_off_y, float layer_off_z,
     float cam_degree, float space_depth);
 using TxSetCornerRadiusFn = void *(*)(void *tx, const void *sp_sc, float corner_radius);
+using TxSetPositionFn = void *(*)(void *tx, const void *sp_sc, float x, float y);
+using TxSetMatrixFn = void *(*)(void *tx, const void *sp_sc, float dsdx, float dtdx, float dtdy, float dsdy);
 using TxApplyFn = int (*)(void *tx, bool synchronous, bool one_way);
 
 using RefIncStrongFn = void (*)(const void *ref, const void *id);
@@ -72,6 +74,8 @@ TxCtorFn g_tx_ctor = nullptr;
 TxClearFn g_tx_clear = nullptr;
 TxSetSurfaceRotationFn g_tx_set_surface_rotation = nullptr;
 TxSetCornerRadiusFn g_tx_set_corner_radius = nullptr;
+TxSetPositionFn g_tx_set_position = nullptr;
+TxSetMatrixFn g_tx_set_matrix = nullptr;
 TxApplyFn g_tx_apply = nullptr;
 
 RefIncStrongFn g_inc_strong = nullptr;
@@ -1170,7 +1174,7 @@ bool read_predback_handoff(int64_t now_ms, PredBackHandoff &out) {
     return true;
 }
 
-bool apply_predback_handoff_start(void *raw_params, const PredBackHandoff &h, ParsedSfAnim &parsed) {
+bool apply_predback_handoff_start(void *tx, const void *sp_sc, void *raw_params, const PredBackHandoff &h, ParsedSfAnim &parsed) {
     if (raw_params == nullptr || !h.valid) return false;
     auto *base = static_cast<uint8_t *>(raw_params);
     const uint8_t *node = nullptr;
@@ -1216,6 +1220,20 @@ bool apply_predback_handoff_start(void *raw_params, const PredBackHandoff &h, Pa
         }
         node = rb_next(node, end_node);
     }
+    // Atomically stamp frame-0 handoff geometry onto the Transaction before startSFAnimation
+    // so SurfaceFlinger never composites a 1.0x fullscreen frame prior to executeSFAnimation.
+    if (tx != nullptr && sp_sc != nullptr && parsed.anim_type == 2) {
+        if (g_tx_set_matrix != nullptr) {
+            g_tx_set_matrix(tx, sp_sc, h.scale, 0.0f, 0.0f, h.scale);
+        }
+        if (g_tx_set_position != nullptr) {
+            g_tx_set_position(tx, sp_sc, h.pos_x, h.pos_y);
+        }
+        if (g_tx_set_corner_radius != nullptr && h.scale > 0.1f) {
+            const float local_corner = std::clamp(h.corner_px / h.scale, 0.0f, 260.0f);
+            g_tx_set_corner_radius(tx, sp_sc, local_corner);
+        }
+    }
     return true;
 }
 
@@ -1236,7 +1254,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
                     PredBackHandoff handoff{};
                     const int64_t now_ms = monotonic_ms();
                     if (read_predback_handoff(now_ms, handoff)) {
-                        apply_predback_handoff_start(raw_params_only, handoff, p_only);
+                        apply_predback_handoff_start(tx, sp_sc, raw_params_only, handoff, p_only);
                     }
                 }
             }
@@ -1273,7 +1291,7 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
                 PredBackHandoff handoff{};
                 const int64_t now_ms = monotonic_ms();
                 if (read_predback_handoff(now_ms, handoff)) {
-                    apply_predback_handoff_start(raw_params, handoff, parsed);
+                    apply_predback_handoff_start(tx, sp_sc, raw_params, handoff, parsed);
                 }
             }
         }
@@ -1293,19 +1311,22 @@ void *hooked_start_sf_animation(void *tx, const void *sp_sc, const void *sp_para
         PredBackHandoff handoff{};
         const int64_t now_ms = monotonic_ms();
         if (read_predback_handoff(now_ms, handoff)) {
-            if (apply_predback_handoff_start(raw_params, handoff, parsed)) {
+            if (apply_predback_handoff_start(tx, sp_sc, raw_params, handoff, parsed)) {
                 if ((now_ms - g_last_handoff_log_ms) > 100) {
                     g_last_handoff_log_ms = now_ms;
                     __android_log_print(
                         ANDROID_LOG_INFO,
                         kTag,
-                        "Applied predback handoff: type=%d age=%lldms s=%.3f pos=(%.0f,%.0f) c=%.0f",
+                        "Applied predback handoff+tx: type=%d age=%lldms s=%.3f pos=(%.0f,%.0f) c=%.0f posFn=%d matFn=%d crFn=%d",
                         parsed.anim_type,
                         static_cast<long long>(now_ms - handoff.ts_ms),
                         handoff.scale,
                         handoff.pos_x,
                         handoff.pos_y,
-                        handoff.corner_px);
+                        handoff.corner_px,
+                        g_tx_set_position != nullptr ? 1 : 0,
+                        g_tx_set_matrix != nullptr ? 1 : 0,
+                        g_tx_set_corner_radius != nullptr ? 1 : 0);
                 }
             }
         }
@@ -1483,6 +1504,10 @@ bool try_hook_libgui(HookFn hook_func) {
         "_ZN7android21SurfaceComposerClient11Transaction18setSurfaceRotationERKNS_2spINS_14SurfaceControlEEEffffffffff"));
     g_tx_set_corner_radius = reinterpret_cast<TxSetCornerRadiusFn>(resolve_symbol(gui_elf,
         "_ZN7android21SurfaceComposerClient11Transaction15setCornerRadiusERKNS_2spINS_14SurfaceControlEEEf"));
+    g_tx_set_position = reinterpret_cast<TxSetPositionFn>(resolve_symbol(gui_elf,
+        "_ZN7android21SurfaceComposerClient11Transaction11setPositionERKNS_2spINS_14SurfaceControlEEEff"));
+    g_tx_set_matrix = reinterpret_cast<TxSetMatrixFn>(resolve_symbol(gui_elf,
+        "_ZN7android21SurfaceComposerClient11Transaction9setMatrixERKNS_2spINS_14SurfaceControlEEEffff"));
     g_tx_apply = reinterpret_cast<TxApplyFn>(resolve_symbol(gui_elf,
         "_ZN7android21SurfaceComposerClient11Transaction5applyEbb"));
 
@@ -1517,8 +1542,12 @@ bool try_hook_libgui(HookFn hook_func) {
     g_started.store(true, std::memory_order_release);
     write_status_file("hooked");
     __android_log_print(ANDROID_LOG_INFO, kTag,
-        "Hooked libgui.so SFAnimation + 3D setSurfaceRotation via ELF phdr (start=%p rot3d=%p)",
-        sym_start, reinterpret_cast<void *>(g_tx_set_surface_rotation));
+        "Hooked libgui.so SFAnimation + frame0 tx lock (start=%p rot3d=%p pos=%p mat=%p cr=%p)",
+        sym_start,
+        reinterpret_cast<void *>(g_tx_set_surface_rotation),
+        reinterpret_cast<void *>(g_tx_set_position),
+        reinterpret_cast<void *>(g_tx_set_matrix),
+        reinterpret_cast<void *>(g_tx_set_corner_radius));
     return true;
 }
 

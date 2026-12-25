@@ -1052,11 +1052,22 @@ internal object PredictiveBackToHomeHook {
             logInfo("handoff prop=${if (propErr == null) "ok" else propErr.javaClass.simpleName} wrote=[$wrote] ms=$nowMs s=$s x=${px.toInt()} y=${py.toInt()} c=${cornerPx.toInt()}")
         }
 
+        private fun clearHandoffForHome() {
+            runCatching {
+                val sp = Class.forName("android.os.SystemProperties")
+                sp.getMethod("set", String::class.java, String::class.java)
+                    .invoke(null, "debug.hc.pb", "")
+            }
+            for (path in arrayOf(
+                "/data/system/hc_predback_handoff",
+                "/data/user/0/com.miui.home/files/hc_predback_handoff",
+            )) {
+                runCatching { java.io.File(path).delete() }
+            }
+        }
+
         private fun onBackInvoked() {
-            logInfo("onBackInvoked: lastP=$lastProgress closing=${closingLeash?.isValid == true} scale=$lastScale")
-            // Publish the exact drag release pose and immediately hand off to com.miui.home's
-            // close-to-icon SFAnimation so the gesture plays as one continuous animation instead
-            // of a 175ms fade-out followed by a second launcher close animation.
+            logInfo("onBackInvoked(handoff-B): lastP=$lastProgress closing=${closingLeash?.isValid == true} scale=$lastScale")
             writeHandoffForHome()
             complete(triggerBack = true)
         }
@@ -1213,9 +1224,8 @@ internal object PredictiveBackToHomeHook {
                 val holdCorner = lastCorner
                 if (scToReset != null && scToReset.isValid) {
                     if (triggerBack) {
-                        // Hold the release pose during the ~55ms IPC gap until com.miui.home starts
-                        // its SFAnimation (avoids the 2-frame fullscreen flash seen in v2), then
-                        // reset the real Task SurfaceControl to identity so scale does not compound.
+                        // Keep the closing Task pinned at its exact handoff pose while com.miui.home
+                        // starts its frame-0 locked CLOSE_TO_HOME SurfaceFlinger animation.
                         applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
                     } else {
                         applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
@@ -1254,42 +1264,24 @@ internal object PredictiveBackToHomeHook {
                 lastHomeScale = 1f
                 api.restoreHomeActivityAfterBack(controller, wakeToRestore, triggerBack)
                 if (triggerBack) {
-                    val pinClosingPose = {
-                        if (scToReset != null && scToReset.isValid) {
-                            runCatching {
-                                SurfaceControl.Transaction().use { tx ->
-                                    tx.setVisibility(scToReset, true)
-                                    api.txSetWindowCropMethod?.invoke(tx, scToReset, boundsWidth.toInt(), boundsHeight.toInt())
-                                    if (api.txSetScaleMethod != null) {
-                                        api.txSetScaleMethod.invoke(tx, scToReset, holdScale, holdScale)
-                                    } else {
-                                        api.txSetMatrixMethod.invoke(tx, scToReset, holdScale, 0f, 0f, holdScale)
-                                    }
-                                    tx.setPosition(scToReset, holdX, holdY)
-                                    api.txSetCornerRadiusMethod?.invoke(tx, scToReset, holdCorner)
-                                    tx.setAlpha(scToReset, 1f)
-                                    tx.apply()
-                                }
-                            }
-                        }
-                    }
                     runCatching { origCallback?.let { api.cbOnBackInvoked.invoke(it) } }
-                    // Pin synchronously right after origCallback.onBackInvoked() so SurfaceFlinger
-                    // never latches WM's intermediate (0, 0) / square-corner frame (5.479s in v16).
-                    pinClosingPose()
                     if (scToReset != null && scToReset.isValid) {
+                        // Synchronously re-pin immediately after onBackInvoked() and across the
+                        // handoff window so Task never flashes back to 1.0x before frame 0 takeover.
+                        applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
                         val pinDelays = longArrayOf(4L, 8L, 12L, 16L, 20L, 24L, 30L, 38L, 46L, 56L)
-                        for (delayMs in pinDelays) {
-                            animHandler.postDelayed({ pinClosingPose() }, delayMs)
+                        for (d in pinDelays) {
+                            animHandler.postDelayed({
+                                if (scToReset.isValid) {
+                                    applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
+                                }
+                            }, d)
                         }
-                        // Defer finishTransition / onAnimationFinished until the 70ms handoff ends so
-                        // WM does not destroy the predict_back leash and flash Task=1.0x fullscreen
-                        // at t=+30ms (0.812s / 3.635s in v15).
                         animHandler.postDelayed({
+                            notifyFinishedLocked(triggerBack, cb, token)
                             if (scToReset.isValid) {
                                 applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                             }
-                            notifyFinishedLocked(triggerBack, cb, token)
                         }, 70L)
                     } else {
                         notifyFinishedLocked(triggerBack, cb, token)
