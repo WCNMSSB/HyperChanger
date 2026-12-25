@@ -1104,6 +1104,7 @@ internal object PredictiveBackToHomeHook {
             corner: Float,
             alpha: Float,
             homeScale: Float = 1f,
+            sync: Boolean = false,
         ) {
             if (!leash.isValid) return
             val logNow = !transformLogged
@@ -1159,7 +1160,16 @@ internal object PredictiveBackToHomeHook {
                         api.txSetCornerRadiusMethod?.invoke(tx, leash, corner)
                     }.exceptionOrNull()
                     tx.setAlpha(leash, alpha.coerceIn(0f, 1f))
-                    tx.apply()
+                    if (sync) {
+                        val syncApplied = runCatching {
+                            tx.javaClass.getMethod("apply", Boolean::class.javaPrimitiveType)
+                                .invoke(tx, true)
+                            true
+                        }.getOrDefault(false)
+                        if (!syncApplied) tx.apply()
+                    } else {
+                        tx.apply()
+                    }
                     if (logNow) {
                         logInfo("applyTransform ok: s=$scale x=${posX.toInt()} y=${posY.toInt()} c=${corner.toInt()} a=$alpha mErr=${matrixErr?.javaClass?.simpleName} cErr=${cornerErr?.javaClass?.simpleName}")
                     }
@@ -1226,7 +1236,7 @@ internal object PredictiveBackToHomeHook {
                     if (triggerBack) {
                         // Keep the closing Task pinned at its exact handoff pose while com.miui.home
                         // starts its frame-0 locked CLOSE_TO_HOME SurfaceFlinger animation.
-                        applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
+                        applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
                     } else {
                         applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
                     }
@@ -1268,7 +1278,7 @@ internal object PredictiveBackToHomeHook {
                     if (scToReset != null && scToReset.isValid) {
                         // Synchronously re-pin immediately after onBackInvoked() and across the
                         // handoff window so Task never flashes back to 1.0x before frame 0 takeover.
-                        applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f)
+                        applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
                         val pinDelays = longArrayOf(4L, 8L, 12L, 16L, 20L, 24L, 30L, 38L, 46L, 56L)
                         for (d in pinDelays) {
                             animHandler.postDelayed({

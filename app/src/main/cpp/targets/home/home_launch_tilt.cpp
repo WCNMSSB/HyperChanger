@@ -1221,17 +1221,35 @@ bool apply_predback_handoff_start(void *tx, const void *sp_sc, void *raw_params,
         node = rb_next(node, end_node);
     }
     // Atomically stamp frame-0 handoff geometry onto the Transaction before startSFAnimation
-    // so SurfaceFlinger never composites a 1.0x fullscreen frame prior to executeSFAnimation.
-    if (tx != nullptr && sp_sc != nullptr && parsed.anim_type == 2) {
-        if (g_tx_set_matrix != nullptr) {
-            g_tx_set_matrix(tx, sp_sc, h.scale, 0.0f, 0.0f, h.scale);
-        }
-        if (g_tx_set_position != nullptr) {
-            g_tx_set_position(tx, sp_sc, h.pos_x, h.pos_y);
-        }
-        if (g_tx_set_corner_radius != nullptr && h.scale > 0.1f) {
-            const float local_corner = std::clamp(h.corner_px / h.scale, 0.0f, 260.0f);
-            g_tx_set_corner_radius(tx, sp_sc, local_corner);
+    // for BOTH app (anim_type == 2) and icon (anim_type == 1) layers so their bounding boxes
+    // match 1:1 on frame 0 (preventing both the 1.0x fullscreen flash and the giant white icon border).
+    if (tx != nullptr && sp_sc != nullptr && (parsed.anim_type == 1 || parsed.anim_type == 2)) {
+        if (parsed.anim_type == 2) {
+            if (g_tx_set_matrix != nullptr) {
+                g_tx_set_matrix(tx, sp_sc, h.scale, 0.0f, 0.0f, h.scale);
+            }
+            if (g_tx_set_position != nullptr) {
+                g_tx_set_position(tx, sp_sc, h.pos_x, h.pos_y);
+            }
+            if (g_tx_set_corner_radius != nullptr && h.scale > 0.1f) {
+                const float local_corner = std::clamp(h.corner_px / h.scale, 0.0f, 260.0f);
+                g_tx_set_corner_radius(tx, sp_sc, local_corner);
+            }
+        } else {
+            const float icon_w = (parsed.valid_icon_width > 40.0f)
+                ? parsed.valid_icon_width
+                : std::max(1.0f, parsed.width.end);
+            const float icon_h = (parsed.valid_icon_height > 40.0f)
+                ? parsed.valid_icon_height
+                : std::max(1.0f, parsed.height.end);
+            const float sx = std::clamp(new_w / icon_w, 0.1f, 32.0f);
+            const float sy = std::clamp(new_h / icon_h, 0.1f, 32.0f);
+            if (g_tx_set_matrix != nullptr) {
+                g_tx_set_matrix(tx, sp_sc, sx, 0.0f, 0.0f, sy);
+            }
+            if (g_tx_set_position != nullptr) {
+                g_tx_set_position(tx, sp_sc, h.pos_x, h.pos_y);
+            }
         }
     }
     return true;
