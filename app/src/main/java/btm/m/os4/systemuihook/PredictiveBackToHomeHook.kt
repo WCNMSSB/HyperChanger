@@ -97,9 +97,17 @@ internal object PredictiveBackToHomeHook {
     }
 
     private val animThread by lazy {
-        HandlerThread("HyperChangerPredBackAnim").apply { start() }
+        HandlerThread(
+            "HyperChangerPredBackAnim",
+            android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY,
+        ).apply { start() }
     }
     private val animHandler by lazy { Handler(animThread.looper) }
+    private val txApplySyncMethod: Method? by lazy {
+        runCatching {
+            SurfaceControl.Transaction::class.java.getMethod("apply", Boolean::class.javaPrimitiveType)
+        }.getOrNull()
+    }
 
     private class FrameworkApi(loader: ClassLoader) {
         val backNavControllerClass: Class<*> = loader.loadClass("com.android.server.wm.BackNavigationController")
@@ -1161,12 +1169,12 @@ internal object PredictiveBackToHomeHook {
                     }.exceptionOrNull()
                     tx.setAlpha(leash, alpha.coerceIn(0f, 1f))
                     if (sync) {
-                        val syncApplied = runCatching {
-                            tx.javaClass.getMethod("apply", Boolean::class.javaPrimitiveType)
-                                .invoke(tx, true)
-                            true
-                        }.getOrDefault(false)
-                        if (!syncApplied) tx.apply()
+                        val method = txApplySyncMethod
+                        if (method != null) {
+                            runCatching { method.invoke(tx, true) }.onFailure { tx.apply() }
+                        } else {
+                            tx.apply()
+                        }
                     } else {
                         tx.apply()
                     }
@@ -1279,18 +1287,20 @@ internal object PredictiveBackToHomeHook {
                         // Synchronously re-pin immediately after onBackInvoked() and across the
                         // handoff window so Task never flashes back to 1.0x before frame 0 takeover.
                         applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
-                        val pinDelays = longArrayOf(4L, 8L, 12L, 16L, 20L, 24L, 32L, 40L, 48L)
+                        val pinActive = java.util.concurrent.atomic.AtomicBoolean(true)
+                        val pinDelays = longArrayOf(2L, 4L, 6L, 8L, 12L, 16L, 20L, 24L, 30L, 36L, 44L, 52L)
                         for (d in pinDelays) {
                             animHandler.postDelayed({
-                                if (scToReset.isValid) {
+                                if (pinActive.get() && scToReset.isValid) {
                                     applyTransform(scToReset, holdScale, holdX, holdY, holdCorner, 1f, sync = true)
                                 }
                             }, d)
                         }
                         animHandler.postDelayed({
+                            pinActive.set(false)
                             notifyFinishedLocked(triggerBack, cb, token)
                             if (scToReset.isValid) {
-                                applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f)
+                                applyTransform(scToReset, 1f, 0f, 0f, 0f, 1f, sync = true)
                             }
                         }, 65L)
                     } else {
