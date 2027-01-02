@@ -5072,6 +5072,25 @@ public class WallpaperProbe {
                         to = blurred;
                     }
                 }
+                // Live Tendies renderer owns the LinkageVideoEngine Surface directly: draw the
+                // cover bitmap onto that Surface without encoding an MP4 or reloading the engine.
+                if (btm.m.os4.systemuihook.TendiesLiveCoverBridge.hasLiveRenderer()) {
+                    try {
+                        if (gen != sTakeoverGen.get()) {
+                            to.recycle();
+                            return;
+                        }
+                        android.graphics.Bitmap liveCopy = to.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                        to.recycle();
+                        btm.m.os4.systemuihook.TendiesLiveCoverBridge.setCover(liveCopy);
+                        sCoverVideoActive = true;
+                        sActiveEngine = eng;
+                        tellSystemUi("videoreload", "the cover is on the live surface");
+                        return;
+                    } catch (Throwable t) {
+                        Xp.w(TAG + "videoWindowTakeover: live cover fast path failed: " + t);
+                    }
+                }
                 Bitmap from = null;
                 boolean ownFrom = false;
                 try {
@@ -5095,12 +5114,6 @@ public class WallpaperProbe {
                         Xp.w(TAG + "videoWindowTakeover: cover video encoding failed");
                         tellSystemUi("videoreload", "the cover video could not be encoded");
                         return;
-                    }
-                    if (btm.m.os4.systemuihook.TendiesLiveCoverBridge.hasLiveRenderer()) {
-                        try {
-                            android.graphics.Bitmap liveCopy = to.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
-                            btm.m.os4.systemuihook.TendiesLiveCoverBridge.setCover(liveCopy);
-                        } catch (Throwable ignored) {}
                     }
                     putCoverVideo(eng, gen, videoFile.getAbsolutePath(), lyricBlur);
                 } finally {
@@ -5153,13 +5166,15 @@ public class WallpaperProbe {
      * the desktop for the length of an unlock.
      */
     private static void giveBack(final int gen, final boolean tell) {
+        final boolean liveActive = btm.m.os4.systemuihook.TendiesLiveCoverBridge.hasLiveRenderer();
         btm.m.os4.systemuihook.TendiesLiveCoverBridge.setCover(null);
         final Object eng = sActiveEngine;
         sCoverVideoActive = false;
         sCoverVideoPath = null;
         sActiveEngine = null;
-        if (eng == null) {
-            if (tell) tellSystemUi("videoreload", "no cover video was active");
+        if (liveActive || eng == null) {
+            sSavedVideoPosMs = -1L;
+            if (tell) tellSystemUi("videoreload", liveActive ? "live surface restored" : "no cover video was active");
             return;
         }
         unpinVideoPath(eng);
