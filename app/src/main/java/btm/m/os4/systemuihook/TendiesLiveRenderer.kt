@@ -111,6 +111,32 @@ internal object TendiesLivePayload {
     }
 }
 
+internal object TendiesLiveCoverBridge {
+    @Volatile private var activeRenderers = 0
+    @Volatile var coverBitmap: android.graphics.Bitmap? = null
+        private set
+    @Volatile var onCoverChanged: (() -> Unit)? = null
+
+    @JvmStatic fun hasLiveRenderer(): Boolean = activeRenderers > 0
+
+    @JvmStatic fun register() {
+        activeRenderers++
+    }
+
+    @JvmStatic fun unregister() {
+        activeRenderers = (activeRenderers - 1).coerceAtLeast(0)
+        if (activeRenderers == 0) {
+            coverBitmap = null
+        }
+    }
+
+    @JvmStatic fun setCover(bitmap: android.graphics.Bitmap?) {
+        val safe = if (bitmap != null && !bitmap.isRecycled) bitmap else null
+        coverBitmap = safe
+        onCoverChanged?.invoke()
+    }
+}
+
 internal class TendiesLiveRenderer(
     private val context: Context,
     private val extracted: TendiesLivePayload.Extracted,
@@ -139,6 +165,15 @@ internal class TendiesLiveRenderer(
     private var frameCount = 0L
 
     init {
+        TendiesLiveCoverBridge.register()
+        TendiesLiveCoverBridge.onCoverChanged = {
+            handler.post {
+                if (!closed) {
+                    drawOnce()
+                    updateScheduleLocked()
+                }
+            }
+        }
         handler.post {
             if (closed) return@post
             choreographer = Choreographer.getInstance()
@@ -272,6 +307,7 @@ internal class TendiesLiveRenderer(
             runCatching { archive?.close() }
             scene = null
             archive = null
+            TendiesLiveCoverBridge.unregister()
             holder = null
             frameRateSurface = null
             thread.quitSafely()
@@ -362,7 +398,20 @@ internal class TendiesLiveRenderer(
             try { h.lockCanvas() } catch (_: Throwable) { null }
         } ?: return
         try {
-            scn.render(canvas, state, elapsed, false)
+            val cover = TendiesLiveCoverBridge.coverBitmap
+            if (cover != null && !cover.isRecycled) {
+                val cw = canvas.width.toFloat()
+                val ch = canvas.height.toFloat()
+                val scale = maxOf(cw / cover.width.coerceAtLeast(1), ch / cover.height.coerceAtLeast(1))
+                val dw = cover.width * scale
+                val dh = cover.height * scale
+                val left = (cw - dw) / 2f
+                val top = (ch - dh) / 2f
+                val dst = android.graphics.RectF(left, top, left + dw, top + dh)
+                canvas.drawBitmap(cover, null, dst, null)
+            } else {
+                scn.render(canvas, state, elapsed, false)
+            }
             frameCount++
             if (frameCount == 1L || frameCount % 240L == 0L) {
                 dbg("live frame=$frameCount state=$state t=${"%.2f".format(elapsed)}", null)

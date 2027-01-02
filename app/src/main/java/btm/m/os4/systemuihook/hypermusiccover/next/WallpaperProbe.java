@@ -4980,6 +4980,7 @@ public class WallpaperProbe {
             sFadeFrom = null;
             // Cover mode is over, so nothing is owed to the desktop at the next lock either.
             sSharedSuspended = false;
+            btm.m.os4.systemuihook.TendiesLiveCoverBridge.setCover(null);
             if (!sCoverVideoActive) {
                 // Taken down before the cover ever reached the window (an encode still running,
                 // which the bumped generation now drops): the user's video never stopped, so the
@@ -5095,6 +5096,12 @@ public class WallpaperProbe {
                         tellSystemUi("videoreload", "the cover video could not be encoded");
                         return;
                     }
+                    if (btm.m.os4.systemuihook.TendiesLiveCoverBridge.hasLiveRenderer()) {
+                        try {
+                            android.graphics.Bitmap liveCopy = to.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                            btm.m.os4.systemuihook.TendiesLiveCoverBridge.setCover(liveCopy);
+                        } catch (Throwable ignored) {}
+                    }
                     putCoverVideo(eng, gen, videoFile.getAbsolutePath(), lyricBlur);
                 } finally {
                     to.recycle();
@@ -5146,6 +5153,7 @@ public class WallpaperProbe {
      * the desktop for the length of an unlock.
      */
     private static void giveBack(final int gen, final boolean tell) {
+        btm.m.os4.systemuihook.TendiesLiveCoverBridge.setCover(null);
         final Object eng = sActiveEngine;
         sCoverVideoActive = false;
         sCoverVideoPath = null;
